@@ -27,10 +27,22 @@ import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import java.time.LocalDate
 import java.time.ZoneId
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 
 class MainActivity : ComponentActivity() {
     private var isUsageAllowed by mutableStateOf(false)
     private var screenTimeMinutes by mutableStateOf(0L)
+
+    private var isNotifAllowed by mutableStateOf(false)
+
+    private val askNotifPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        isNotifAllowed = granted
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -40,6 +52,16 @@ class MainActivity : ComponentActivity() {
 
                     Column(modifier = Modifier.padding(innerPadding)) {
                         Text(text = if (isUsageAllowed) "Usage Access: ON" else "Usage Access: OFF")
+
+                        Text(text = if (isNotifAllowed) "Notifications: ON" else "Notifications: OFF")
+
+                        if (!isNotifAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            Button(onClick = {
+                                askNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }) {
+                                Text("Allow Notifications")
+                            }
+                        }
 
                         if (isUsageAllowed) {
                             Text(text = "Today: $screenTimeMinutes min")
@@ -65,6 +87,10 @@ class MainActivity : ComponentActivity() {
         if (isUsageAllowed) {
             screenTimeMinutes = getTodayScreenTimeMinutes(this)
         }
+
+        isNotifAllowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
     }
 }
 
