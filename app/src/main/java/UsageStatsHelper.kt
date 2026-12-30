@@ -4,6 +4,7 @@ import android.app.AppOpsManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
+import android.os.Build
 import android.os.Process
 import java.time.LocalDate
 import java.time.ZoneId
@@ -18,13 +19,22 @@ data class TodayUsageData(
     val intervals: List<UsageInterval>
 )
 
+@Suppress("DEPRECATION")
 fun hasUsageAccess(appContext: Context): Boolean {
     val permissionChecker = appContext.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
-    val permissionStatus = permissionChecker.checkOpNoThrow(
-        AppOpsManager.OPSTR_GET_USAGE_STATS,
-        Process.myUid(),
-        appContext.packageName
-    )
+    val permissionStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        permissionChecker.unsafeCheckOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            Process.myUid(),
+            appContext.packageName
+        )
+    } else {
+        permissionChecker.checkOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            Process.myUid(),
+            appContext.packageName
+        )
+    }
     return permissionStatus == AppOpsManager.MODE_ALLOWED
 }
 
@@ -85,7 +95,8 @@ fun getTodayUsageData(appContext: Context): TodayUsageData {
                     activeClass = null
                 }
             }
-            UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
+            UsageEvents.Event.SCREEN_NON_INTERACTIVE,
+            UsageEvents.Event.KEYGUARD_SHOWN -> {
                 if (sessionStart != null) {
                     recordSession(currentEvent.timeStamp)
                     sessionStart = null

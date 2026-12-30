@@ -21,10 +21,14 @@ class BootReceiver : BroadcastReceiver() {
                 PackageManager.PERMISSION_GRANTED
 
         if (hasUsageAccess(context) && hasNotifPerm) {
-            val interval = prefs.getLong("interval_minutes", 60L)
+            val interval = prefs.getLong("interval_minutes", 60L).coerceAtLeast(1L)
             val serviceIntent = Intent(context, ScreenTimeService::class.java)
                 .putExtra("interval_minutes", interval)
-            ContextCompat.startForegroundService(context, serviceIntent)
+            try {
+                ContextCompat.startForegroundService(context, serviceIntent)
+            } catch (_: Exception) {
+                // System may block background FGS starts on some OEM boot states
+            }
         }
     }
 }

@@ -41,8 +41,9 @@ class ScreenTimeService : Service() {
     }
 
     private val revertToLiveTask = Runnable {
+        if (!isRunning) return@Runnable
         val usedMinutes = getTodayScreenTimeMinutes(this)
-        val notifManager = getSystemService(NotificationManager::class.java)
+        val notifManager = getSystemService(NotificationManager::class.java) ?: return@Runnable
         notifManager.notify(
             liveNotifId,
             buildNotif(usedMinutes, getTodayReminderCount(), isAlert = false)
@@ -81,8 +82,8 @@ class ScreenTimeService : Service() {
             NotificationManager.IMPORTANCE_HIGH
         )
 
-        notifManager.createNotificationChannel(silentChannel)
-        notifManager.createNotificationChannel(alertChannel)
+        notifManager?.createNotificationChannel(silentChannel)
+        notifManager?.createNotificationChannel(alertChannel)
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -118,9 +119,10 @@ class ScreenTimeService : Service() {
         val usedMinutes = getTodayScreenTimeMinutes(this)
         val currentAlertBlock = usedMinutes / alertIntervalMinutes
 
+        // Reset block counter after midnight rollover
         if (currentAlertBlock < lastAlertBlock) lastAlertBlock = 0L
 
-        val notifManager = getSystemService(NotificationManager::class.java)
+        val notifManager = getSystemService(NotificationManager::class.java) ?: return
         updateTimer.removeCallbacks(revertToLiveTask)
 
         if (currentAlertBlock > lastAlertBlock) {
@@ -193,10 +195,14 @@ class ScreenTimeService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         updateTimer.removeCallbacks(refreshTask)
         updateTimer.removeCallbacks(revertToLiveTask)
-        unregisterReceiver(screenReceiver)
-        isRunning = false
+        try {
+            unregisterReceiver(screenReceiver)
+        } catch (_: IllegalArgumentException) {
+            // Receiver was already unregistered or never registered
+        }
         super.onDestroy()
     }
 
