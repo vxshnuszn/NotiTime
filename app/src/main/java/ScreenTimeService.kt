@@ -10,10 +10,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.StyleSpan
 import androidx.core.app.NotificationCompat
 import java.time.LocalDate
 
@@ -157,6 +161,16 @@ class ScreenTimeService : Service() {
         val titleText = if (isAlert) "Time Check!" else "Today's Screen Time"
         val timeLabel = if (reminderCount == 1) "time" else "times"
 
+        val durationText = formatDuration(usedMinutes)
+        val styledBody = SpannableString(durationText).apply {
+            setSpan(
+                StyleSpan(Typeface.BOLD),
+                0,
+                durationText.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -169,7 +183,8 @@ class ScreenTimeService : Service() {
 
         return NotificationCompat.Builder(this, chosenChannel)
             .setContentTitle(titleText)
-            .setContentText("${formatDuration(usedMinutes)} used · Reminded: $reminderCount $timeLabel")
+            .setContentText(styledBody)
+            .setSubText("Reminded $reminderCount $timeLabel")
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
