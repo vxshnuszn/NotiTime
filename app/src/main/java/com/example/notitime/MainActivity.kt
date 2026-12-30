@@ -81,7 +81,7 @@ class MainActivity : ComponentActivity() {
 
                         if (isUsageAllowed) {
                             Text(
-                                text = "Today: $screenTimeMinutes min",
+                                text = "Today: ${formatDuration(screenTimeMinutes)}",
                                 style = MaterialTheme.typography.titleLarge
                             )
                         } else {
@@ -253,4 +253,14 @@ fun getTodayScreenTimeMinutes(appContext: Context): Long {
     }
 
     return totalMillis / 60_000L
+}
+
+fun formatDuration(totalMinutes: Long): String {
+    val hours = totalMinutes / 60L
+    val mins = totalMinutes % 60L
+    return when {
+        hours > 0 && mins > 0 -> "${hours}h ${mins}m"
+        hours > 0 -> "${hours}h"
+        else -> "${mins}m"
+    }
 }

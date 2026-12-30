@@ -129,7 +129,7 @@ class ScreenTimeService : Service() {
 
         return NotificationCompat.Builder(this, chosenChannel)
             .setContentTitle(titleText)
-            .setContentText("$usedMinutes min used")
+            .setContentText("${formatDuration(usedMinutes)} used")
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
