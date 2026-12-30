@@ -1,5 +1,5 @@
 package com.example.notitime
-
+import androidx.compose.material3.OutlinedTextField
 import android.app.AppOpsManager
 import android.content.Context
 import android.os.Build
@@ -43,6 +43,9 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         isNotifAllowed = granted
     }
+
+    private var alertMinutesInput by mutableStateOf("60")
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -60,6 +63,24 @@ class MainActivity : ComponentActivity() {
                                 askNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                             }) {
                                 Text("Allow Notifications")
+                            }
+                        }
+
+                        if (isUsageAllowed && isNotifAllowed) {
+                            OutlinedTextField(
+                                value = alertMinutesInput,
+                                onValueChange = { alertMinutesInput = it.filter { ch -> ch.isDigit() } },
+                                label = { Text("Alert every (minutes)") },
+                                singleLine = true
+                            )
+
+                            Button(onClick = {
+                                val interval = alertMinutesInput.toLongOrNull() ?: 60L
+                                val serviceIntent = Intent(this@MainActivity, ScreenTimeService::class.java)
+                                    .putExtra("interval_minutes", interval)
+                                ContextCompat.startForegroundService(this@MainActivity, serviceIntent)
+                            }) {
+                                Text("Start Live Tracking")
                             }
                         }
 
