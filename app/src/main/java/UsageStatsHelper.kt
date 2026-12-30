@@ -8,6 +8,16 @@ import android.os.Process
 import java.time.LocalDate
 import java.time.ZoneId
 
+data class UsageInterval(
+    val startMinuteOfDay: Float,
+    val endMinuteOfDay: Float
+)
+
+data class TodayUsageData(
+    val totalMinutes: Long,
+    val intervals: List<UsageInterval>
+)
+
 fun hasUsageAccess(appContext: Context): Boolean {
     val permissionChecker = appContext.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
     val permissionStatus = permissionChecker.checkOpNoThrow(
@@ -18,22 +28,37 @@ fun hasUsageAccess(appContext: Context): Boolean {
     return permissionStatus == AppOpsManager.MODE_ALLOWED
 }
 
-fun getTodayScreenTimeMinutes(appContext: Context): Long {
+fun getTodayUsageData(appContext: Context): TodayUsageData {
     val usageReader = appContext.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
 
-    val midnightTime = LocalDate.now()
+    val midnightMillis = LocalDate.now()
         .atStartOfDay(ZoneId.systemDefault())
         .toInstant()
         .toEpochMilli()
     val rightNow = System.currentTimeMillis()
 
-    val eventLog = usageReader.queryEvents(midnightTime, rightNow)
+    val eventLog = usageReader.queryEvents(midnightMillis, rightNow)
     val currentEvent = UsageEvents.Event()
 
     var totalMillis = 0L
+    val intervals = mutableListOf<UsageInterval>()
+
     var sessionStart: Long? = null
     var activePackage: String? = null
     var activeClass: String? = null
+
+    fun recordSession(endMillis: Long) {
+        val start = sessionStart ?: return
+        val duration = (endMillis - start).coerceAtLeast(0L)
+        if (duration > 0L) {
+            totalMillis += duration
+            val startMin = ((start - midnightMillis) / 60_000f).coerceIn(0f, 1440f)
+            val endMin = ((endMillis - midnightMillis) / 60_000f).coerceIn(0f, 1440f)
+            if (endMin > startMin) {
+                intervals.add(UsageInterval(startMin, endMin))
+            }
+        }
+    }
 
     while (eventLog.hasNextEvent()) {
         eventLog.getNextEvent(currentEvent)
@@ -41,7 +66,7 @@ fun getTodayScreenTimeMinutes(appContext: Context): Long {
         when (currentEvent.eventType) {
             UsageEvents.Event.ACTIVITY_RESUMED -> {
                 if (sessionStart != null) {
-                    totalMillis += (currentEvent.timeStamp - sessionStart).coerceAtLeast(0L)
+                    recordSession(currentEvent.timeStamp)
                 }
                 sessionStart = currentEvent.timeStamp
                 activePackage = currentEvent.packageName
@@ -54,7 +79,7 @@ fun getTodayScreenTimeMinutes(appContext: Context): Long {
                     currentEvent.packageName == activePackage &&
                     currentEvent.className == activeClass
                 ) {
-                    totalMillis += (currentEvent.timeStamp - sessionStart).coerceAtLeast(0L)
+                    recordSession(currentEvent.timeStamp)
                     sessionStart = null
                     activePackage = null
                     activeClass = null
@@ -62,7 +87,7 @@ fun getTodayScreenTimeMinutes(appContext: Context): Long {
             }
             UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
                 if (sessionStart != null) {
-                    totalMillis += (currentEvent.timeStamp - sessionStart).coerceAtLeast(0L)
+                    recordSession(currentEvent.timeStamp)
                     sessionStart = null
                     activePackage = null
                     activeClass = null
@@ -72,12 +97,20 @@ fun getTodayScreenTimeMinutes(appContext: Context): Long {
     }
 
     if (sessionStart != null) {
-        totalMillis += (rightNow - sessionStart).coerceAtLeast(0L)
+        recordSession(rightNow)
     }
 
-    return totalMillis / 60_000L
+    return TodayUsageData(
+        totalMinutes = totalMillis / 60_000L,
+        intervals = intervals
+    )
 }
 
+fun getTodayScreenTimeMinutes(appContext: Context): Long {
+    return getTodayUsageData(appContext).totalMinutes
+}
+
+// Compact format for notification shade ("1h 25m")
 fun formatDuration(totalMinutes: Long): String {
     val hours = totalMinutes / 60L
     val mins = totalMinutes % 60L
@@ -85,5 +118,16 @@ fun formatDuration(totalMinutes: Long): String {
         hours > 0 && mins > 0 -> "${hours}h ${mins}m"
         hours > 0 -> "${hours}h"
         else -> "${mins}m"
+    }
+}
+
+// Full format for inside the app ("1 hr 25 min")
+fun formatDurationApp(totalMinutes: Long): String {
+    val hours = totalMinutes / 60L
+    val mins = totalMinutes % 60L
+    return when {
+        hours > 0 && mins > 0 -> "$hours hr $mins min"
+        hours > 0 -> "$hours hr"
+        else -> "$mins min"
     }
 }
