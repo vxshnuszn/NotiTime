@@ -34,11 +34,18 @@ class ScreenTimeService : Service() {
         }
     }
 
+    private val revertToLiveTask = Runnable {
+        val usedMinutes = getTodayScreenTimeMinutes(this)
+        val notifManager = getSystemService(NotificationManager::class.java)
+        notifManager.notify(liveNotifId, buildNotif(usedMinutes, isAlert = false))
+    }
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     updateTimer.removeCallbacks(refreshTask)
+                    updateTimer.removeCallbacks(revertToLiveTask)
                 }
                 Intent.ACTION_SCREEN_ON,
                 Intent.ACTION_USER_PRESENT -> {
@@ -85,7 +92,7 @@ class ScreenTimeService : Service() {
         val usedMinutes = getTodayScreenTimeMinutes(this)
         lastAlertBlock = usedMinutes / alertIntervalMinutes
 
-        val initialNotif = buildNotif(usedMinutes, shouldAlert = false)
+        val initialNotif = buildNotif(usedMinutes, isAlert = false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(liveNotifId, initialNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
@@ -94,6 +101,7 @@ class ScreenTimeService : Service() {
 
         isRunning = true
         updateTimer.removeCallbacks(refreshTask)
+        updateTimer.removeCallbacks(revertToLiveTask)
         updateTimer.postDelayed(refreshTask, 60_000L)
         return START_STICKY
     }
@@ -104,18 +112,23 @@ class ScreenTimeService : Service() {
 
         if (currentAlertBlock < lastAlertBlock) lastAlertBlock = 0L
 
-        val shouldAlert = currentAlertBlock > lastAlertBlock
-        if (shouldAlert) {
-            lastAlertBlock = currentAlertBlock
-        }
-
         val notifManager = getSystemService(NotificationManager::class.java)
-        notifManager.notify(liveNotifId, buildNotif(usedMinutes, shouldAlert))
+        updateTimer.removeCallbacks(revertToLiveTask)
+
+        if (currentAlertBlock > lastAlertBlock) {
+            lastAlertBlock = currentAlertBlock
+            // Pop up "Time Check!" on the same ID
+            notifManager.notify(liveNotifId, buildNotif(usedMinutes, isAlert = true))
+            // Flip back to "Today's Screen Time" after 5 seconds
+            updateTimer.postDelayed(revertToLiveTask, 5_000L)
+        } else {
+            notifManager.notify(liveNotifId, buildNotif(usedMinutes, isAlert = false))
+        }
     }
 
-    private fun buildNotif(usedMinutes: Long, shouldAlert: Boolean): Notification {
-        val chosenChannel = if (shouldAlert) alertChannelId else silentChannelId
-        val titleText = if (shouldAlert) "Time Check!" else "Today's Screen Time"
+    private fun buildNotif(usedMinutes: Long, isAlert: Boolean): Notification {
+        val chosenChannel = if (isAlert) alertChannelId else silentChannelId
+        val titleText = if (isAlert) "Time Check!" else "Today's Screen Time"
 
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -133,12 +146,13 @@ class ScreenTimeService : Service() {
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
-            .setOnlyAlertOnce(!shouldAlert)
+            .setOnlyAlertOnce(!isAlert)
             .build()
     }
 
     override fun onDestroy() {
         updateTimer.removeCallbacks(refreshTask)
+        updateTimer.removeCallbacks(revertToLiveTask)
         unregisterReceiver(screenReceiver)
         isRunning = false
         super.onDestroy()
