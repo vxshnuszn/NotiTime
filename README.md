@@ -1,6 +1,6 @@
 # NotiTime
 
-A lightweight Android screen time tracker built with **Kotlin & Jetpack Compose**. It keeps today's screen time visible in your notification shade, sends custom interval reminders, and visualizes every session on a live 24-hour chronograph dial.
+NotiTime is a lightweight Android screen time awareness app built with Kotlin & Jetpack Compose. Instead of locking you out of apps, it simply keeps your daily usage visible in your notification shade, sends custom interval nudges, and visualizes every session on a live 24-hour dial.
 
 ## Features
 - **Persistent notification:** Shows today's total screen time right in the shade, updated live via a foreground service.
