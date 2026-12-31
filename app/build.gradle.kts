@@ -10,7 +10,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.example.notitime"
+        applicationId = "com.vishnu.notitime"
         minSdk = 26
         targetSdk = 37
         versionCode = 1
