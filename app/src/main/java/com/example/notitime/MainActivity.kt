@@ -4,12 +4,18 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BlurMaskFilter
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
+import android.graphics.SweepGradient
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -29,16 +35,18 @@ import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,10 +54,12 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,6 +80,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -80,11 +92,15 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -92,6 +108,8 @@ import com.example.notitime.ui.theme.NotiTimeTheme
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -250,7 +268,8 @@ class MainActivity : ComponentActivity() {
 
     private var isUsageAllowed by mutableStateOf(false)
     private var isNotifAllowed by mutableStateOf(false)
-    private var usageData by mutableStateOf(TodayUsageData(0L, emptyList()))
+    private var isBatteryUnrestricted by mutableStateOf(true)
+    private var usageData by mutableStateOf(TodayUsageData(0L, emptyList(), false))
     private var alertHoursInput by mutableStateOf("1")
     private var alertMinutesInput by mutableStateOf("0")
     private var savedIntervalMinutes by mutableLongStateOf(60L)
@@ -260,6 +279,35 @@ class MainActivity : ComponentActivity() {
     private var greeting by mutableStateOf("")
     private var todayLabel by mutableStateOf("")
     private var currentTimeMinutes by mutableFloatStateOf(0f)
+    private var lastCheckedDate by mutableStateOf(LocalDate.now().toString())
+
+    @Volatile
+    private var isRefreshingUsage = false
+
+    private val refreshHandler = Handler(Looper.getMainLooper())
+    private val bgExecutor = Executors.newSingleThreadExecutor()
+
+    // 1-second tick so the "now" needle and active usage arc advance smoothly in real time
+    private val liveClockTask = object : Runnable {
+        override fun run() {
+            val today = LocalDate.now().toString()
+            if (today != lastCheckedDate) {
+                lastCheckedDate = today
+                refreshDashboardData()
+            } else {
+                refreshClockLabels()
+            }
+            refreshHandler.postDelayed(this, 1_000L)
+        }
+    }
+
+    // 5-second background poll for UsageStatsManager & reminder count while app is open
+    private val liveRefreshTask = object : Runnable {
+        override fun run() {
+            refreshDashboardData()
+            refreshHandler.postDelayed(this, 5_000L)
+        }
+    }
 
     private val askNotifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -272,7 +320,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val prefs = getSharedPreferences("notitime_prefs", Context.MODE_PRIVATE)
-        val savedTotalMinutes = prefs.getLong("interval_minutes", 60L).coerceAtLeast(1L)
+        val savedTotalMinutes = prefs.getLong("interval_minutes", 60L).coerceIn(1L, 99L * 60L + 59L)
         savedIntervalMinutes = savedTotalMinutes
         alertHoursInput = (savedTotalMinutes / 60L).toString()
         alertMinutesInput = (savedTotalMinutes % 60L).toString()
@@ -285,6 +333,9 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         setContent {
+            val focusManager = LocalFocusManager.current
+            val keyboardController = LocalSoftwareKeyboardController.current
+
             val preset = MeshPresets[selectedAccentIndex]
             val accentColor by animateColorAsState(
                 targetValue = preset.primary,
@@ -344,26 +395,31 @@ class MainActivity : ComponentActivity() {
             val mergedSessions = remember(usageData.intervals) {
                 mergeCloseIntervals(usageData.intervals)
             }
-            val longestSessionMin = remember(mergedSessions) {
-                mergedSessions.maxOfOrNull {
-                    (it.endMinuteOfDay - it.startMinuteOfDay).roundToInt().coerceAtLeast(1)
+            val longestSessionMin = remember(mergedSessions, usageData.totalMinutes) {
+                val maxFromSessions = mergedSessions.maxOfOrNull {
+                    (it.endMinuteOfDay - it.startMinuteOfDay).toInt().coerceAtLeast(0)
                 } ?: 0
+                maxFromSessions.coerceIn(0, usageData.totalMinutes.toInt().coerceAtLeast(0))
             }
             val averageSessionMin = remember(mergedSessions, usageData.totalMinutes) {
                 if (mergedSessions.isEmpty() || usageData.totalMinutes <= 0L) {
                     0L
                 } else {
-                    (usageData.totalMinutes / mergedSessions.size).coerceAtLeast(1L)
+                    usageData.totalMinutes / mergedSessions.size
                 }
             }
 
+            // Play the sweep intro once when sessions first load
             val drawProgress = remember { Animatable(0f) }
-            LaunchedEffect(mergedSessions) {
-                drawProgress.snapTo(0f)
-                drawProgress.animateTo(
-                    targetValue = 1f,
-                    animationSpec = tween(durationMillis = 850, easing = FastOutSlowInEasing)
-                )
+            var hasAnimatedDial by remember { mutableStateOf(false) }
+            LaunchedEffect(mergedSessions.isNotEmpty()) {
+                if (mergedSessions.isNotEmpty() && !hasAnimatedDial) {
+                    drawProgress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(durationMillis = 850, easing = FastOutSlowInEasing)
+                    )
+                    hasAnimatedDial = true
+                }
             }
 
             NotiTimeTheme {
@@ -371,7 +427,6 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier
                         .fillMaxSize()
                         .drawWithCache {
-                            // 1) Rich 3-stop diagonal base plane
                             val baseShader = LinearGradient(
                                 0f,
                                 0f,
@@ -389,7 +444,6 @@ class MainActivity : ComponentActivity() {
                                 shader = baseShader
                             }
 
-                            // 2) Warm/contrasting radial bloom in upper-right corner
                             val orb1Shader = RadialGradient(
                                 size.width * 0.96f,
                                 size.height * 0.14f,
@@ -405,7 +459,6 @@ class MainActivity : ComponentActivity() {
                                 shader = orb1Shader
                             }
 
-                            // 3) Deep complementary radial bloom in lower-left corner
                             val orb2Shader = RadialGradient(
                                 size.width * 0.08f,
                                 size.height * 0.86f,
@@ -519,7 +572,10 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
 
-                                    if (!isUsageAllowed || (!isNotifAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)) {
+                                    if (!isUsageAllowed ||
+                                        (!isNotifAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) ||
+                                        !isBatteryUnrestricted
+                                    ) {
                                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                             if (!isUsageAllowed) {
                                                 GlassPermissionBanner(
@@ -529,9 +585,7 @@ class MainActivity : ComponentActivity() {
                                                     buttonStart = buttonStart,
                                                     buttonEnd = buttonEnd,
                                                     onButtonColor = onButtonColor,
-                                                    onClick = {
-                                                        startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-                                                    }
+                                                    onClick = { openUsageAccessSettings() }
                                                 )
                                             }
                                             if (!isNotifAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -545,6 +599,17 @@ class MainActivity : ComponentActivity() {
                                                     onClick = {
                                                         askNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                                                     }
+                                                )
+                                            }
+                                            if (!isBatteryUnrestricted) {
+                                                GlassPermissionBanner(
+                                                    title = "Background Battery",
+                                                    description = "Set to Unrestricted so One UI doesn't kill tracking.",
+                                                    buttonText = "Allow",
+                                                    buttonStart = buttonStart,
+                                                    buttonEnd = buttonEnd,
+                                                    onButtonColor = onButtonColor,
+                                                    onClick = { openBatterySettings() }
                                                 )
                                             }
                                         }
@@ -600,12 +665,13 @@ class MainActivity : ComponentActivity() {
                                     ) {
                                         ModernChronoDial24h(
                                             intervals = mergedSessions,
+                                            hasActiveSession = usageData.hasActiveSession,
                                             sessionCount = mergedSessions.size,
                                             totalMinutes = usageData.totalMinutes,
-                                            nowMinutes = currentTimeMinutes,
+                                            nowMinutes = { currentTimeMinutes },
                                             accentColor = accentColor,
                                             secondaryColor = secondaryColor,
-                                            drawProgress = drawProgress.value
+                                            drawProgress = { drawProgress.value }
                                         )
                                     }
                                 }
@@ -639,9 +705,7 @@ class MainActivity : ComponentActivity() {
                                                 value = alertHoursInput,
                                                 unit = "hr",
                                                 maxDigits = 2,
-                                                onValueChange = {
-                                                    alertHoursInput = it.filter { ch -> ch.isDigit() }
-                                                },
+                                                onValueChange = { alertHoursInput = it },
                                                 accentColor = secondaryColor,
                                                 modifier = Modifier.weight(1f)
                                             )
@@ -649,9 +713,7 @@ class MainActivity : ComponentActivity() {
                                                 value = alertMinutesInput,
                                                 unit = "min",
                                                 maxDigits = 3,
-                                                onValueChange = {
-                                                    alertMinutesInput = it.filter { ch -> ch.isDigit() }
-                                                },
+                                                onValueChange = { alertMinutesInput = it },
                                                 accentColor = secondaryColor,
                                                 modifier = Modifier.weight(1f)
                                             )
@@ -675,9 +737,12 @@ class MainActivity : ComponentActivity() {
                                                     )
                                                     .border(0.65.dp, ButtonSpecularBrush, CircleShape)
                                                     .clickable {
+                                                        focusManager.clearFocus()
+                                                        keyboardController?.hide()
+
                                                         val hours = alertHoursInput.toLongOrNull() ?: 0L
                                                         val mins = alertMinutesInput.toLongOrNull() ?: 0L
-                                                        val interval = (hours * 60L + mins).coerceAtLeast(1L)
+                                                        val interval = (hours * 60L + mins).coerceIn(1L, 99L * 60L + 59L)
 
                                                         savedIntervalMinutes = interval
                                                         alertHoursInput = (interval / 60L).toString()
@@ -693,10 +758,14 @@ class MainActivity : ComponentActivity() {
                                                             this@MainActivity,
                                                             ScreenTimeService::class.java
                                                         ).putExtra("interval_minutes", interval)
-                                                        ContextCompat.startForegroundService(
-                                                            this@MainActivity,
-                                                            serviceIntent
-                                                        )
+                                                        try {
+                                                            ContextCompat.startForegroundService(
+                                                                this@MainActivity,
+                                                                serviceIntent
+                                                            )
+                                                        } catch (_: Exception) {
+                                                            // Service will retry on next foreground resume
+                                                        }
                                                     }
                                             ) {
                                                 Text(
@@ -720,6 +789,8 @@ class MainActivity : ComponentActivity() {
                                                         .background(GlassRecessedBrush)
                                                         .border(0.65.dp, GlassBorderBrush, CircleShape)
                                                         .clickable {
+                                                            focusManager.clearFocus()
+                                                            keyboardController?.hide()
                                                             stopService(
                                                                 Intent(
                                                                     this@MainActivity,
@@ -854,9 +925,13 @@ class MainActivity : ComponentActivity() {
                                                         verticalArrangement = Arrangement.spacedBy(8.dp)
                                                     ) {
                                                         mergedSessions.asReversed().forEach { session ->
-                                                            val durationMin = (session.endMinuteOfDay - session.startMinuteOfDay)
+                                                            val startMinRounded = session.startMinuteOfDay
                                                                 .roundToInt()
-                                                                .coerceAtLeast(1)
+                                                                .coerceIn(0, 1439)
+                                                            val endMinRounded = session.endMinuteOfDay
+                                                                .roundToInt()
+                                                                .coerceIn(startMinRounded, 1439)
+                                                            val durationMin = endMinRounded - startMinRounded
                                                             Row(
                                                                 modifier = Modifier
                                                                     .fillMaxWidth()
@@ -878,14 +953,14 @@ class MainActivity : ComponentActivity() {
                                                                             .background(secondaryColor)
                                                                     )
                                                                     Text(
-                                                                        text = "${formatMinuteOfDay(session.startMinuteOfDay)} – ${formatMinuteOfDay(session.endMinuteOfDay)}",
+                                                                        text = "${formatMinuteOfDay(startMinRounded.toFloat())} – ${formatMinuteOfDay(endMinRounded.toFloat())}",
                                                                         color = TextPrimary,
                                                                         fontSize = 13.sp,
                                                                         fontWeight = FontWeight.Medium
                                                                     )
                                                                 }
                                                                 Text(
-                                                                    text = formatDurationApp(durationMin.toLong()),
+                                                                    text = if (durationMin <= 0) "<1 min" else formatDurationApp(durationMin.toLong()),
                                                                     color = TextMuted,
                                                                     fontSize = 12.sp
                                                                 )
@@ -1005,33 +1080,126 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshDashboardData()
+
+        if (isTracking && isUsageAllowed && isNotifAllowed && !ScreenTimeService.isRunning) {
+            val prefs = getSharedPreferences("notitime_prefs", Context.MODE_PRIVATE)
+            val interval = prefs.getLong("interval_minutes", 60L).coerceIn(1L, 99L * 60L + 59L)
+            val serviceIntent = Intent(this, ScreenTimeService::class.java)
+                .putExtra("interval_minutes", interval)
+            try {
+                ContextCompat.startForegroundService(this, serviceIntent)
+            } catch (_: Exception) {
+                // Skip silently if system restricts background start during transition
+            }
+        }
+
+        refreshHandler.removeCallbacks(liveClockTask)
+        refreshHandler.postDelayed(liveClockTask, 1_000L)
+
+        refreshHandler.removeCallbacks(liveRefreshTask)
+        refreshHandler.postDelayed(liveRefreshTask, 5_000L)
+    }
+
+    override fun onPause() {
+        refreshHandler.removeCallbacks(liveClockTask)
+        refreshHandler.removeCallbacks(liveRefreshTask)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        refreshHandler.removeCallbacksAndMessages(null)
+        bgExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun openUsageAccessSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        } catch (_: Exception) {
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (_: Exception) {
+                // No compatible settings screen available
+            }
+        }
+    }
+
+    private fun openBatterySettings() {
+        val reqIntent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName")
+        )
+        try {
+            startActivity(reqIntent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+                try {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                } catch (_: Exception) {
+                    // No compatible settings screen available
+                }
+            }
+        }
+    }
+
+    private fun refreshDashboardData() {
         refreshClockLabels()
 
         val prefs = getSharedPreferences("notitime_prefs", Context.MODE_PRIVATE)
         val today = LocalDate.now().toString()
+        lastCheckedDate = today
         val savedDate = prefs.getString("reminder_date", null)
         reminderCount = if (savedDate == today) prefs.getInt("reminder_count", 0) else 0
 
-        isUsageAllowed = hasUsageAccess(this)
-        if (isUsageAllowed) {
-            usageData = getTodayUsageData(this)
+        val usageAllowed = hasUsageAccess(this)
+        isUsageAllowed = usageAllowed
+        if (!usageAllowed) {
+            usageData = TodayUsageData(0L, emptyList(), false)
+        } else if (!isRefreshingUsage && !bgExecutor.isShutdown) {
+            isRefreshingUsage = true
+            val appCtx = applicationContext
+            try {
+                bgExecutor.execute {
+                    val fresh = try {
+                        getTodayUsageData(appCtx)
+                    } finally {
+                        isRefreshingUsage = false
+                    }
+                    refreshHandler.post {
+                        if (!isFinishing && !isDestroyed && isUsageAllowed) {
+                            usageData = fresh
+                        }
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                isRefreshingUsage = false
+            }
         }
 
         isNotifAllowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                 ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED
 
-        if (isTracking && isUsageAllowed && isNotifAllowed && !ScreenTimeService.isRunning) {
-            val interval = prefs.getLong("interval_minutes", 60L).coerceAtLeast(1L)
-            val serviceIntent = Intent(this, ScreenTimeService::class.java)
-                .putExtra("interval_minutes", interval)
-            ContextCompat.startForegroundService(this, serviceIntent)
-        }
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        isBatteryUnrestricted = powerManager?.isIgnoringBatteryOptimizations(packageName) ?: true
     }
 
     private fun refreshClockLabels() {
         val now = LocalTime.now()
-        currentTimeMinutes = now.hour * 60f + now.minute
+        currentTimeMinutes = now.hour * 60f + now.minute + now.second / 60f
         greeting = when (now.hour) {
             in 5..11 -> "Good morning"
             in 12..16 -> "Good afternoon"
@@ -1082,7 +1250,8 @@ private fun StatPill(
                 color = TextMuted,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = value,
@@ -1090,6 +1259,7 @@ private fun StatPill(
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 style = TextStyle(fontFeatureSettings = "tnum")
             )
         }
@@ -1099,12 +1269,13 @@ private fun StatPill(
 @Composable
 private fun ModernChronoDial24h(
     intervals: List<UsageInterval>,
+    hasActiveSession: Boolean,
     sessionCount: Int,
     totalMinutes: Long,
-    nowMinutes: Float,
+    nowMinutes: () -> Float,
     accentColor: Color,
     secondaryColor: Color,
-    drawProgress: Float
+    drawProgress: () -> Float
 ) {
     val sessionLabel = if (sessionCount == 1) "session" else "sessions"
     val textMeasurer = rememberTextMeasurer()
@@ -1120,7 +1291,10 @@ private fun ModernChronoDial24h(
 
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier.size(322.dp)
+        modifier = Modifier
+            .widthIn(max = 322.dp)
+            .fillMaxWidth()
+            .aspectRatio(1f)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1174,241 +1348,267 @@ private fun ModernChronoDial24h(
                 .background(GlassDialSheenBrush)
                 .border(0.75.dp, GlassBorderBrush, CircleShape)
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val center = Offset(size.width / 2f, size.height / 2f)
-                val trackWidth = 7.dp.toPx()
-                val ringRadius = size.minDimension / 2f - 20.dp.toPx()
-                val topLeft = Offset(center.x - ringRadius, center.y - ringRadius)
-                val arcSize = Size(ringRadius * 2f, ringRadius * 2f)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .drawWithCache {
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        val trackWidth = 7.dp.toPx()
+                        val ringRadius = size.minDimension / 2f - 20.dp.toPx()
+                        val topLeft = Offset(center.x - ringRadius, center.y - ringRadius)
+                        val arcSize = Size(ringRadius * 2f, ringRadius * 2f)
+                        val outerBezelR = ringRadius + trackWidth / 2f + 6.dp.toPx()
+                        val tickOuter = ringRadius - 12.dp.toPx()
+                        val labelRadius = tickOuter - 24.dp.toPx()
 
-                // Machined double bezel rings
-                val outerBezelR = ringRadius + trackWidth / 2f + 6.dp.toPx()
-                drawCircle(
-                    color = Color(0x34FFFFFF),
-                    radius = outerBezelR,
-                    center = center,
-                    style = Stroke(width = 0.7.dp.toPx())
-                )
-                drawCircle(
-                    color = Color(0x18FFFFFF),
-                    radius = outerBezelR - 2.5.dp.toPx(),
-                    center = center,
-                    style = Stroke(width = 0.55.dp.toPx())
-                )
-
-                // Cardinal outer lume pips on the bezel (12, 6, 12, 6)
-                for (q in 0 until 4) {
-                    val rad = (90f + q * 90f) * PI / 180.0
-                    val pipPos = Offset(
-                        x = center.x + ((outerBezelR + 2.8.dp.toPx()) * cos(rad)).toFloat(),
-                        y = center.y + ((outerBezelR + 2.8.dp.toPx()) * sin(rad)).toFloat()
-                    )
-                    drawCircle(
-                        color = Color(0xC8FFFFFF),
-                        radius = 1.6.dp.toPx(),
-                        center = pipPos
-                    )
-                }
-
-                // Clean translucent glass track (no muddy gray fill)
-                drawArc(
-                    color = Color(0x18FFFFFF),
-                    startAngle = 0f,
-                    sweepAngle = 360f,
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = Stroke(width = trackWidth)
-                )
-
-                // Inner chamfer hairline framing track channel
-                drawCircle(
-                    color = Color(0x2AFFFFFF),
-                    radius = ringRadius - trackWidth / 2f - 0.8.dp.toPx(),
-                    center = center,
-                    style = Stroke(width = 0.55.dp.toPx())
-                )
-
-                // Flush luminous usage segments (unused time stays completely clean & transparent)
-                val maxSweepAngle = drawProgress * 360f
-                val arcBrush = Brush.sweepGradient(
-                    colors = listOf(accentColor, secondaryColor, accentColor),
-                    center = center
-                )
-                val arcGlowBrush = Brush.sweepGradient(
-                    colors = listOf(
-                        accentColor.copy(alpha = 0.28f),
-                        secondaryColor.copy(alpha = 0.30f),
-                        accentColor.copy(alpha = 0.28f)
-                    ),
-                    center = center
-                )
-
-                intervals.forEach { session ->
-                    val safeStart = session.startMinuteOfDay.coerceIn(0f, 1440f)
-                    val safeEnd = session.endMinuteOfDay.coerceIn(safeStart, 1440f)
-                    val startOffsetDeg = (safeStart / 1440f) * 360f
-                    if (startOffsetDeg < maxSweepAngle) {
-                        val rawSweep = ((safeEnd - safeStart) / 1440f) * 360f
-                        val clampedEnd = (startOffsetDeg + rawSweep.coerceAtLeast(1.2f))
-                            .coerceAtMost(minOf(maxSweepAngle, 360f))
-                        val sweep = clampedEnd - startOffsetDeg
-                        if (sweep > 0f) {
-                            // Subtle halo underneath the crisp segment
-                            drawArc(
-                                brush = arcGlowBrush,
-                                startAngle = 90f + startOffsetDeg,
-                                sweepAngle = sweep,
-                                useCenter = false,
-                                topLeft = topLeft,
-                                size = arcSize,
-                                style = Stroke(width = trackWidth + 7.dp.toPx(), cap = StrokeCap.Butt)
-                            )
-                            drawArc(
-                                brush = arcBrush,
-                                startAngle = 90f + startOffsetDeg,
-                                sweepAngle = sweep,
-                                useCenter = false,
-                                topLeft = topLeft,
-                                size = arcSize,
-                                style = Stroke(width = trackWidth, cap = StrokeCap.Butt)
+                        val arcBrush = Brush.sweepGradient(
+                            colors = listOf(accentColor, secondaryColor, accentColor),
+                            center = center
+                        )
+                        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                            style = Paint.Style.STROKE
+                            strokeWidth = trackWidth
+                            strokeCap = Paint.Cap.BUTT
+                            maskFilter = BlurMaskFilter(4.5.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
+                            shader = SweepGradient(
+                                center.x,
+                                center.y,
+                                intArrayOf(
+                                    accentColor.copy(alpha = 0.42f).toArgb(),
+                                    secondaryColor.copy(alpha = 0.46f).toArgb(),
+                                    accentColor.copy(alpha = 0.42f).toArgb()
+                                ),
+                                null
                             )
                         }
-                    }
-                }
 
-                // Precision chronograph indices (double batons at cardinals)
-                val tickOuter = ringRadius - 12.dp.toPx()
-                for (i in 0 until 96) {
-                    val rad = (90f + (i / 96f) * 360f) * PI / 180.0
-                    val isCardinal = i % 24 == 0
-                    val isQuarter = i % 12 == 0
-                    val isHour = i % 4 == 0
-
-                    if (isCardinal) {
-                        val batonLen = 12.dp.toPx()
-                        val perpAngle = rad + PI / 2.0
-                        val halfGap = 1.8.dp.toPx()
-                        for (side in listOf(-1f, 1f)) {
-                            val offsetX = (cos(perpAngle) * halfGap * side).toFloat()
-                            val offsetY = (sin(perpAngle) * halfGap * side).toFloat()
-                            val start = Offset(
-                                x = center.x + (tickOuter * cos(rad)).toFloat() + offsetX,
-                                y = center.y + (tickOuter * sin(rad)).toFloat() + offsetY
+                        val majorStyle = TextStyle(
+                            color = TextPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        val minorStyle = TextStyle(
+                            color = Color(0xB0FFFFFF),
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        val hourLabels = (0 until 24).map { hour ->
+                            val label = when {
+                                hour == 0 || hour == 12 -> "12"
+                                hour < 12 -> hour.toString()
+                                else -> (hour - 12).toString()
+                            }
+                            val isCardinal = hour % 6 == 0
+                            val rad = (90f + hour * 15f) * PI / 180.0
+                            val pos = Offset(
+                                x = center.x + (labelRadius * cos(rad)).toFloat(),
+                                y = center.y + (labelRadius * sin(rad)).toFloat()
                             )
-                            val end = Offset(
-                                x = center.x + ((tickOuter - batonLen) * cos(rad)).toFloat() + offsetX,
-                                y = center.y + ((tickOuter - batonLen) * sin(rad)).toFloat() + offsetY
+                            val layout = textMeasurer.measure(
+                                label,
+                                if (isCardinal) majorStyle else minorStyle
+                            )
+                            layout to Offset(
+                                x = pos.x - layout.size.width / 2f,
+                                y = pos.y - layout.size.height / 2f
+                            )
+                        }
+
+                        onDrawBehind {
+                            val currentNowMin = nowMinutes().coerceIn(0f, 1440f)
+
+                            // Machined double bezel rings
+                            drawCircle(
+                                color = Color(0x34FFFFFF),
+                                radius = outerBezelR,
+                                center = center,
+                                style = Stroke(width = 0.7.dp.toPx())
+                            )
+                            drawCircle(
+                                color = Color(0x18FFFFFF),
+                                radius = outerBezelR - 2.5.dp.toPx(),
+                                center = center,
+                                style = Stroke(width = 0.55.dp.toPx())
+                            )
+
+                            // Cardinal outer lume pips on the bezel (12, 6, 12, 6)
+                            for (q in 0 until 4) {
+                                val rad = (90f + q * 90f) * PI / 180.0
+                                val pipPos = Offset(
+                                    x = center.x + ((outerBezelR + 2.8.dp.toPx()) * cos(rad)).toFloat(),
+                                    y = center.y + ((outerBezelR + 2.8.dp.toPx()) * sin(rad)).toFloat()
+                                )
+                                drawCircle(
+                                    color = Color(0xC8FFFFFF),
+                                    radius = 1.6.dp.toPx(),
+                                    center = pipPos
+                                )
+                            }
+
+                            // Clean translucent glass track
+                            drawArc(
+                                color = Color(0x18FFFFFF),
+                                startAngle = 0f,
+                                sweepAngle = 360f,
+                                useCenter = false,
+                                topLeft = topLeft,
+                                size = arcSize,
+                                style = Stroke(width = trackWidth)
+                            )
+
+                            // Inner chamfer hairline framing track channel
+                            drawCircle(
+                                color = Color(0x2AFFFFFF),
+                                radius = ringRadius - trackWidth / 2f - 0.8.dp.toPx(),
+                                center = center,
+                                style = Stroke(width = 0.55.dp.toPx())
+                            )
+
+                            // Flush luminous usage segments
+                            val maxSweepAngle = drawProgress().coerceIn(0f, 1f) * 360f
+                            intervals.forEachIndexed { index, session ->
+                                val isLiveTail = hasActiveSession && index == intervals.lastIndex
+                                val safeStart = session.startMinuteOfDay.coerceIn(0f, 1440f)
+                                val rawEnd = if (isLiveTail) {
+                                    maxOf(session.endMinuteOfDay, currentNowMin)
+                                } else {
+                                    session.endMinuteOfDay
+                                }
+                                val safeEnd = rawEnd.coerceIn(safeStart, 1440f)
+                                val startOffsetDeg = (safeStart / 1440f) * 360f
+                                if (startOffsetDeg < maxSweepAngle) {
+                                    val rawSweep = ((safeEnd - safeStart) / 1440f) * 360f
+                                    val clampedEnd = (startOffsetDeg + rawSweep.coerceAtLeast(0.5f))
+                                        .coerceAtMost(minOf(maxSweepAngle, 360f))
+                                    val sweep = clampedEnd - startOffsetDeg
+                                    if (sweep > 0f) {
+                                        drawContext.canvas.nativeCanvas.drawArc(
+                                            topLeft.x,
+                                            topLeft.y,
+                                            topLeft.x + arcSize.width,
+                                            topLeft.y + arcSize.height,
+                                            90f + startOffsetDeg,
+                                            sweep,
+                                            false,
+                                            glowPaint
+                                        )
+                                        drawArc(
+                                            brush = arcBrush,
+                                            startAngle = 90f + startOffsetDeg,
+                                            sweepAngle = sweep,
+                                            useCenter = false,
+                                            topLeft = topLeft,
+                                            size = arcSize,
+                                            style = Stroke(width = trackWidth, cap = StrokeCap.Butt)
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Clean "now" marker straddling the outer usage track
+                            val nowRad = (90f + (currentNowMin / 1440f) * 360f) * PI / 180.0
+                            val trackInnerEdge = ringRadius - trackWidth / 2f - 2.dp.toPx()
+                            val trackOuterEdge = ringRadius + trackWidth / 2f + 2.dp.toPx()
+                            val nowInner = Offset(
+                                x = center.x + (trackInnerEdge * cos(nowRad)).toFloat(),
+                                y = center.y + (trackInnerEdge * sin(nowRad)).toFloat()
+                            )
+                            val nowOuter = Offset(
+                                x = center.x + (trackOuterEdge * cos(nowRad)).toFloat(),
+                                y = center.y + (trackOuterEdge * sin(nowRad)).toFloat()
+                            )
+                            drawLine(
+                                color = Color(0x66000000),
+                                start = nowInner,
+                                end = nowOuter,
+                                strokeWidth = 3.8.dp.toPx(),
+                                cap = StrokeCap.Round
                             )
                             drawLine(
                                 color = TextPrimary,
-                                start = start,
-                                end = end,
-                                strokeWidth = 1.3.dp.toPx(),
+                                start = nowInner,
+                                end = nowOuter,
+                                strokeWidth = 1.8.dp.toPx(),
                                 cap = StrokeCap.Round
                             )
+
+                            // Precision chronograph indices (double batons at cardinals)
+                            for (i in 0 until 96) {
+                                val rad = (90f + (i / 96f) * 360f) * PI / 180.0
+                                val isCardinal = i % 24 == 0
+                                val isQuarter = i % 12 == 0
+                                val isHour = i % 4 == 0
+
+                                if (isCardinal) {
+                                    val batonLen = 12.dp.toPx()
+                                    val perpAngle = rad + PI / 2.0
+                                    val halfGap = 1.8.dp.toPx()
+                                    for (side in listOf(-1f, 1f)) {
+                                        val offsetX = (cos(perpAngle) * halfGap * side).toFloat()
+                                        val offsetY = (sin(perpAngle) * halfGap * side).toFloat()
+                                        val start = Offset(
+                                            x = center.x + (tickOuter * cos(rad)).toFloat() + offsetX,
+                                            y = center.y + (tickOuter * sin(rad)).toFloat() + offsetY
+                                        )
+                                        val end = Offset(
+                                            x = center.x + ((tickOuter - batonLen) * cos(rad)).toFloat() + offsetX,
+                                            y = center.y + ((tickOuter - batonLen) * sin(rad)).toFloat() + offsetY
+                                        )
+                                        drawLine(
+                                            color = TextPrimary,
+                                            start = start,
+                                            end = end,
+                                            strokeWidth = 1.3.dp.toPx(),
+                                            cap = StrokeCap.Round
+                                        )
+                                    }
+                                } else {
+                                    val tickLen = when {
+                                        isQuarter -> 8.5.dp.toPx()
+                                        isHour -> 5.5.dp.toPx()
+                                        else -> 2.8.dp.toPx()
+                                    }
+                                    val start = Offset(
+                                        x = center.x + (tickOuter * cos(rad)).toFloat(),
+                                        y = center.y + (tickOuter * sin(rad)).toFloat()
+                                    )
+                                    val end = Offset(
+                                        x = center.x + ((tickOuter - tickLen) * cos(rad)).toFloat(),
+                                        y = center.y + ((tickOuter - tickLen) * sin(rad)).toFloat()
+                                    )
+                                    drawLine(
+                                        color = when {
+                                            isQuarter -> Color(0xE0FFFFFF)
+                                            isHour -> Color(0xA6FFFFFF)
+                                            else -> Color(0x32FFFFFF)
+                                        },
+                                        start = start,
+                                        end = end,
+                                        strokeWidth = when {
+                                            isQuarter -> 1.35.dp.toPx()
+                                            isHour -> 0.95.dp.toPx()
+                                            else -> 0.65.dp.toPx()
+                                        },
+                                        cap = StrokeCap.Round
+                                    )
+                                }
+                            }
+
+                            // Ultra-fine open framing ring
+                            drawCircle(
+                                color = Color(0x16FFFFFF),
+                                radius = labelRadius - 14.dp.toPx(),
+                                center = center,
+                                style = Stroke(width = 0.55.dp.toPx())
+                            )
+
+                            // Cached 1–12 numerals
+                            hourLabels.forEach { (layout, topLeftPos) ->
+                                drawText(textLayoutResult = layout, topLeft = topLeftPos)
+                            }
                         }
-                    } else {
-                        val tickLen = when {
-                            isQuarter -> 8.5.dp.toPx()
-                            isHour -> 5.5.dp.toPx()
-                            else -> 2.8.dp.toPx()
-                        }
-                        val start = Offset(
-                            x = center.x + (tickOuter * cos(rad)).toFloat(),
-                            y = center.y + (tickOuter * sin(rad)).toFloat()
-                        )
-                        val end = Offset(
-                            x = center.x + ((tickOuter - tickLen) * cos(rad)).toFloat(),
-                            y = center.y + ((tickOuter - tickLen) * sin(rad)).toFloat()
-                        )
-                        drawLine(
-                            color = when {
-                                isQuarter -> Color(0xE0FFFFFF)
-                                isHour -> Color(0xA6FFFFFF)
-                                else -> Color(0x32FFFFFF)
-                            },
-                            start = start,
-                            end = end,
-                            strokeWidth = when {
-                                isQuarter -> 1.35.dp.toPx()
-                                isHour -> 0.95.dp.toPx()
-                                else -> 0.65.dp.toPx()
-                            },
-                            cap = StrokeCap.Round
-                        )
                     }
-                }
-
-                // Detached precision "now" needle + tiny counter pip
-                val nowRad = (90f + (nowMinutes / 1440f) * 360f) * PI / 180.0
-                val nowOuter = Offset(
-                    x = center.x + ((tickOuter + 2.dp.toPx()) * cos(nowRad)).toFloat(),
-                    y = center.y + ((tickOuter + 2.dp.toPx()) * sin(nowRad)).toFloat()
-                )
-                val nowInner = Offset(
-                    x = center.x + ((tickOuter - 12.dp.toPx()) * cos(nowRad)).toFloat(),
-                    y = center.y + ((tickOuter - 12.dp.toPx()) * sin(nowRad)).toFloat()
-                )
-                val pipCenter = Offset(
-                    x = center.x + ((tickOuter - 13.5.dp.toPx()) * cos(nowRad)).toFloat(),
-                    y = center.y + ((tickOuter - 13.5.dp.toPx()) * sin(nowRad)).toFloat()
-                )
-                drawLine(
-                    color = secondaryColor,
-                    start = nowInner,
-                    end = nowOuter,
-                    strokeWidth = 1.6.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-                drawCircle(
-                    color = secondaryColor,
-                    radius = 2.2.dp.toPx(),
-                    center = pipCenter
-                )
-
-                // Crisp 1-12 numerals + ultra-fine open framing ring
-                val labelRadius = tickOuter - 24.dp.toPx()
-                drawCircle(
-                    color = Color(0x16FFFFFF),
-                    radius = labelRadius - 14.dp.toPx(),
-                    center = center,
-                    style = Stroke(width = 0.55.dp.toPx())
-                )
-
-                val majorStyle = TextStyle(
-                    color = TextPrimary,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                val minorStyle = TextStyle(
-                    color = Color(0xB0FFFFFF),
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Medium
-                )
-
-                for (hour in 0 until 24) {
-                    val label = when {
-                        hour == 0 || hour == 12 -> "12"
-                        hour < 12 -> hour.toString()
-                        else -> (hour - 12).toString()
-                    }
-                    val isCardinal = hour % 6 == 0
-                    val rad = (90f + hour * 15f) * PI / 180.0
-                    val pos = Offset(
-                        x = center.x + (labelRadius * cos(rad)).toFloat(),
-                        y = center.y + (labelRadius * sin(rad)).toFloat()
-                    )
-                    val layout = textMeasurer.measure(label, if (isCardinal) majorStyle else minorStyle)
-                    drawText(
-                        textLayoutResult = layout,
-                        topLeft = Offset(
-                            x = pos.x - layout.size.width / 2f,
-                            y = pos.y - layout.size.height / 2f
-                        )
-                    )
-                }
-            }
+            )
 
             // Simple open center readout
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1448,6 +1648,11 @@ private fun GlassPillInput(
     accentColor: Color,
     modifier: Modifier = Modifier
 ) {
+    val focusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val interactionSource = remember { MutableInteractionSource() }
+
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1456,20 +1661,46 @@ private fun GlassPillInput(
             .clip(CircleShape)
             .background(GlassRecessedBrush)
             .border(0.65.dp, GlassBorderBrush, CircleShape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null
+            ) { focusRequester.requestFocus() }
             .padding(horizontal = 20.dp)
     ) {
         BasicTextField(
             value = value,
-            onValueChange = { onValueChange(it.take(maxDigits)) },
+            onValueChange = { raw ->
+                onValueChange(raw.filter { ch -> ch.isDigit() }.take(maxDigits))
+            },
             singleLine = true,
             textStyle = TextStyle(
                 color = TextPrimary,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold
             ),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Number,
+                imeAction = ImeAction.Done
+            ),
+            keyboardActions = KeyboardActions(
+                onDone = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                }
+            ),
             cursorBrush = SolidColor(accentColor),
-            modifier = Modifier.weight(1f)
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .focusRequester(focusRequester),
+            decorationBox = { innerTextField ->
+                Box(
+                    contentAlignment = Alignment.CenterStart,
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    innerTextField()
+                }
+            }
         )
         Text(
             text = unit,
@@ -1575,7 +1806,7 @@ private fun mergeCloseIntervals(raw: List<UsageInterval>): List<UsageInterval> {
     for (i in 1 until sorted.size) {
         val current = sorted[i]
         val last = merged.last()
-        if (current.startMinuteOfDay - last.endMinuteOfDay <= 1f) {
+        if (current.startMinuteOfDay - last.endMinuteOfDay <= 0.05f) {
             merged[merged.lastIndex] = last.copy(
                 endMinuteOfDay = maxOf(last.endMinuteOfDay, current.endMinuteOfDay)
             )

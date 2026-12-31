@@ -13,22 +13,21 @@ class BootReceiver : BroadcastReceiver() {
         if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
 
         val prefs = context.getSharedPreferences("notitime_prefs", Context.MODE_PRIVATE)
-        val isTracking = prefs.getBoolean("is_tracking", false)
-        if (!isTracking) return
+        if (!prefs.getBoolean("is_tracking", false)) return
+        if (!hasUsageAccess(context)) return
 
-        val hasNotifPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+        val notifAllowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                 ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED
+        if (!notifAllowed) return
 
-        if (hasUsageAccess(context) && hasNotifPerm) {
-            val interval = prefs.getLong("interval_minutes", 60L).coerceAtLeast(1L)
-            val serviceIntent = Intent(context, ScreenTimeService::class.java)
-                .putExtra("interval_minutes", interval)
-            try {
-                ContextCompat.startForegroundService(context, serviceIntent)
-            } catch (_: Exception) {
-                // System may block background FGS starts on some OEM boot states
-            }
+        val interval = prefs.getLong("interval_minutes", 60L).coerceIn(1L, 99L * 60L + 59L)
+        val serviceIntent = Intent(context, ScreenTimeService::class.java)
+            .putExtra("interval_minutes", interval)
+        try {
+            ContextCompat.startForegroundService(context, serviceIntent)
+        } catch (_: Exception) {
+            // MainActivity will restart tracking on next open
         }
     }
 }

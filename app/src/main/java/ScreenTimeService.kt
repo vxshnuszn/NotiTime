@@ -20,18 +20,29 @@ import android.text.Spanned
 import android.text.style.StyleSpan
 import androidx.core.app.NotificationCompat
 import java.time.LocalDate
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class ScreenTimeService : Service() {
 
     private val silentChannelId = "notitime_live"
     private val alertChannelId = "notitime_alert"
     private val liveNotifId = 1
+    private val alertNotifId = 2
 
     private var alertIntervalMinutes = 60L
     private var lastAlertBlock = 0L
+    private var hasSeededAlertBlock = false
+
+    @Volatile
+    private var isServiceDestroyed = false
+
+    @Volatile
+    private var isQueryInFlight = false
 
     private val prefs by lazy { getSharedPreferences("notitime_prefs", Context.MODE_PRIVATE) }
     private val updateTimer = Handler(Looper.getMainLooper())
+    private val bgExecutor = Executors.newSingleThreadExecutor()
 
     private val refreshTask = object : Runnable {
         override fun run() {
@@ -40,14 +51,8 @@ class ScreenTimeService : Service() {
         }
     }
 
-    private val revertToLiveTask = Runnable {
-        if (!isRunning) return@Runnable
-        val usedMinutes = getTodayScreenTimeMinutes(this)
-        val notifManager = getSystemService(NotificationManager::class.java) ?: return@Runnable
-        notifManager.notify(
-            liveNotifId,
-            buildNotif(usedMinutes, getTodayReminderCount(), isAlert = false)
-        )
+    private val clearAlertTask = Runnable {
+        getSystemService(NotificationManager::class.java)?.cancel(alertNotifId)
     }
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -55,7 +60,6 @@ class ScreenTimeService : Service() {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     updateTimer.removeCallbacks(refreshTask)
-                    updateTimer.removeCallbacks(revertToLiveTask)
                 }
                 Intent.ACTION_SCREEN_ON,
                 Intent.ACTION_USER_PRESENT -> {
@@ -96,34 +100,92 @@ class ScreenTimeService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val savedInterval = prefs.getLong("interval_minutes", 60L)
         val chosenInterval = intent?.getLongExtra("interval_minutes", savedInterval) ?: savedInterval
-        alertIntervalMinutes = chosenInterval.coerceAtLeast(1L)
+        alertIntervalMinutes = chosenInterval.coerceIn(1L, 99L * 60L + 59L)
+        hasSeededAlertBlock = false
 
-        val usedMinutes = getTodayScreenTimeMinutes(this)
-        lastAlertBlock = usedMinutes / alertIntervalMinutes
+        val today = LocalDate.now().toString()
+        val cachedMinutes = if (prefs.getString("last_used_date", null) == today) {
+            prefs.getLong("last_used_minutes", 0L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
 
-        val initialNotif = buildNotif(usedMinutes, getTodayReminderCount(), isAlert = false)
+        val initialNotif = if (hasUsageAccess(this)) {
+            buildNotif(cachedMinutes, getTodayReminderCount(), isAlert = false)
+        } else {
+            buildPermissionMissingNotif()
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(liveNotifId, initialNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(liveNotifId, initialNotif)
         }
 
+        isServiceDestroyed = false
         isRunning = true
+        updateNotification()
         updateTimer.removeCallbacks(refreshTask)
-        updateTimer.removeCallbacks(revertToLiveTask)
         updateTimer.postDelayed(refreshTask, 60_000L)
         return START_STICKY
     }
 
     private fun updateNotification() {
-        val usedMinutes = getTodayScreenTimeMinutes(this)
+        if (isServiceDestroyed) return
+        val appCtx = applicationContext
+        if (!hasUsageAccess(appCtx)) {
+            getSystemService(NotificationManager::class.java)
+                ?.notify(liveNotifId, buildPermissionMissingNotif())
+            return
+        }
+
+        if (isQueryInFlight || bgExecutor.isShutdown) return
+        isQueryInFlight = true
+        try {
+            bgExecutor.execute {
+                val usedMinutes = try {
+                    if (hasUsageAccess(appCtx)) getTodayScreenTimeMinutes(appCtx) else null
+                } finally {
+                    isQueryInFlight = false
+                }
+                updateTimer.post {
+                    if (isServiceDestroyed) return@post
+                    val notifManager = getSystemService(NotificationManager::class.java) ?: return@post
+                    if (usedMinutes == null) {
+                        notifManager.notify(liveNotifId, buildPermissionMissingNotif())
+                        return@post
+                    }
+                    applyUsageUpdate(notifManager, usedMinutes)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            isQueryInFlight = false
+        }
+    }
+
+    private fun applyUsageUpdate(notifManager: NotificationManager, usedMinutes: Long) {
+        val today = LocalDate.now().toString()
+        if (prefs.getString("last_used_date", null) != today ||
+            prefs.getLong("last_used_minutes", -1L) != usedMinutes
+        ) {
+            prefs.edit()
+                .putString("last_used_date", today)
+                .putLong("last_used_minutes", usedMinutes)
+                .apply()
+        }
+
         val currentAlertBlock = usedMinutes / alertIntervalMinutes
+        if (!hasSeededAlertBlock) {
+            lastAlertBlock = currentAlertBlock
+            hasSeededAlertBlock = true
+            notifManager.notify(
+                liveNotifId,
+                buildNotif(usedMinutes, getTodayReminderCount(), isAlert = false)
+            )
+            return
+        }
 
         // Reset block counter after midnight rollover
         if (currentAlertBlock < lastAlertBlock) lastAlertBlock = 0L
-
-        val notifManager = getSystemService(NotificationManager::class.java) ?: return
-        updateTimer.removeCallbacks(revertToLiveTask)
 
         if (currentAlertBlock > lastAlertBlock) {
             lastAlertBlock = currentAlertBlock
@@ -131,9 +193,14 @@ class ScreenTimeService : Service() {
 
             notifManager.notify(
                 liveNotifId,
+                buildNotif(usedMinutes, reminderCount, isAlert = false)
+            )
+            notifManager.notify(
+                alertNotifId,
                 buildNotif(usedMinutes, reminderCount, isAlert = true)
             )
-            updateTimer.postDelayed(revertToLiveTask, 5_000L)
+            updateTimer.removeCallbacks(clearAlertTask)
+            updateTimer.postDelayed(clearAlertTask, 5_000L)
         } else {
             notifManager.notify(
                 liveNotifId,
@@ -158,6 +225,30 @@ class ScreenTimeService : Service() {
         return newCount
     }
 
+    private fun openAppPendingIntent(): PendingIntent {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(
+            this,
+            0,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun buildPermissionMissingNotif(): Notification {
+        return NotificationCompat.Builder(this, silentChannelId)
+            .setContentTitle("Usage access needed")
+            .setContentText("Open NotiTime to re-enable Usage Access")
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentIntent(openAppPendingIntent())
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+
     private fun buildNotif(usedMinutes: Long, reminderCount: Int, isAlert: Boolean): Notification {
         val chosenChannel = if (isAlert) alertChannelId else silentChannelId
         val titleText = if (isAlert) "Time Check!" else "Today's Screen Time"
@@ -173,31 +264,30 @@ class ScreenTimeService : Service() {
             )
         }
 
-        val openAppIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val pendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            openAppIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(this, chosenChannel)
+        val builder = NotificationCompat.Builder(this, chosenChannel)
             .setContentTitle(titleText)
             .setContentText(styledBody)
             .setSubText("Reminded $reminderCount $timeLabel")
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-            .setContentIntent(pendingIntent)
-            .setOngoing(true)
+            .setContentIntent(openAppPendingIntent())
+            .setPriority(if (isAlert) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
+            .setOngoing(!isAlert)
+            .setAutoCancel(isAlert)
             .setOnlyAlertOnce(!isAlert)
-            .build()
+
+        if (isAlert) {
+            builder.setTimeoutAfter(5_000L)
+        }
+
+        return builder.build()
     }
 
     override fun onDestroy() {
+        isServiceDestroyed = true
         isRunning = false
-        updateTimer.removeCallbacks(refreshTask)
-        updateTimer.removeCallbacks(revertToLiveTask)
+        updateTimer.removeCallbacksAndMessages(null)
+        bgExecutor.shutdownNow()
+        getSystemService(NotificationManager::class.java)?.cancel(alertNotifId)
         try {
             unregisterReceiver(screenReceiver)
         } catch (_: IllegalArgumentException) {
