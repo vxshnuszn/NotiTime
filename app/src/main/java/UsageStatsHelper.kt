@@ -1,18 +1,37 @@
 package com.example.notitime
 
+import android.Manifest
 import android.app.AppOpsManager
 import android.app.KeyguardManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.Process
-import android.util.Log
-import java.time.Instant
+import androidx.core.content.ContextCompat
 import java.time.LocalDate
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
+
+object NotiTimePrefs {
+    const val NAME = "notitime_prefs"
+    const val KEY_INTERVAL_MINUTES = "interval_minutes"
+    const val KEY_IS_TRACKING = "is_tracking"
+    const val KEY_ACCENT_INDEX = "accent_index"
+    const val KEY_REMINDER_DATE = "reminder_date"
+    const val KEY_REMINDER_COUNT = "reminder_count"
+    const val KEY_LAST_USED_DATE = "last_used_date"
+    const val KEY_LAST_USED_MINUTES = "last_used_minutes"
+
+    const val DEFAULT_INTERVAL_MINUTES = 60L
+    const val MIN_INTERVAL_MINUTES = 1L
+    const val MAX_INTERVAL_MINUTES = 99L * 60L + 59L
+
+    fun clampInterval(minutes: Long): Long =
+        minutes.coerceIn(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES)
+}
 
 data class UsageInterval(
     val startMinuteOfDay: Float,
@@ -29,11 +48,27 @@ data class TodayUsageData(
 fun hasUsageAccess(appContext: Context): Boolean {
     val appOps = appContext.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
     val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), appContext.packageName)
+        appOps.unsafeCheckOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            Process.myUid(),
+            appContext.packageName
+        )
     } else {
-        appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), appContext.packageName)
+        appOps.checkOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            Process.myUid(),
+            appContext.packageName
+        )
     }
     return mode == AppOpsManager.MODE_ALLOWED
+}
+
+fun hasNotificationPermission(appContext: Context): Boolean {
+    return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
 }
 
 fun getTodayUsageData(appContext: Context): TodayUsageData {
@@ -42,10 +77,9 @@ fun getTodayUsageData(appContext: Context): TodayUsageData {
     val keyguardManager = appContext.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
 
     val zone = ZoneId.systemDefault()
-    val timeFmt = DateTimeFormatter.ofPattern("HH:mm:ss")
     val midnightMillis = LocalDate.now().atStartOfDay(zone).toInstant().toEpochMilli()
     val rightNow = System.currentTimeMillis()
-    val lookbackStart = midnightMillis - 48L * 60L * 60_000L
+    val lookbackStart = midnightMillis - 24L * 60L * 60_000L
 
     val eventLog = try {
         usageReader.queryEvents(lookbackStart, rightNow)
@@ -54,10 +88,8 @@ fun getTodayUsageData(appContext: Context): TodayUsageData {
     } ?: return TodayUsageData(0L, emptyList(), false)
 
     val event = UsageEvents.Event()
-    val recent = ArrayDeque<String>()
     val intervals = mutableListOf<UsageInterval>()
 
-    var eventCount = 0
     var totalMillis = 0L
     var sessionStart: Long? = null
     var isScreenOn = false
@@ -91,86 +123,79 @@ fun getTodayUsageData(appContext: Context): TodayUsageData {
 
     while (eventLog.hasNextEvent()) {
         eventLog.getNextEvent(event)
-        eventCount++
-
-        val ts = currentTimeSafe(event.timeStamp, rightNow)
+        val ts = minOf(event.timeStamp, rightNow)
         val pkg = event.packageName.orEmpty()
         val isLockscreenSurface = pkg.isEmpty() ||
                 pkg == "com.android.systemui" ||
                 pkg == "com.samsung.android.app.aodservice"
 
-        val label = when (event.eventType) {
+        when (event.eventType) {
             UsageEvents.Event.SCREEN_INTERACTIVE -> {
                 isScreenOn = true
                 if (!keyguardManager.isKeyguardSecure) isLocked = false
                 syncState(ts)
-                "ON"
             }
-            UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
-                isScreenOn = false
-                syncState(ts)
-                "OFF"
-            }
+            UsageEvents.Event.SCREEN_NON_INTERACTIVE,
             UsageEvents.Event.DEVICE_SHUTDOWN -> {
                 isScreenOn = false
                 syncState(ts)
-                "SHUTDOWN"
             }
             UsageEvents.Event.DEVICE_STARTUP -> {
                 sessionStart = null
                 isScreenOn = false
                 isLocked = keyguardManager.isKeyguardSecure
-                "BOOT"
             }
             UsageEvents.Event.KEYGUARD_SHOWN -> {
                 isLocked = true
                 syncState(ts)
-                "LOCK"
             }
             UsageEvents.Event.KEYGUARD_HIDDEN -> {
                 isLocked = false
                 syncState(ts)
-                "UNLOCK"
             }
             UsageEvents.Event.ACTIVITY_RESUMED -> {
                 if (!isLockscreenSurface) {
+                    // Recover if the OS skipped KEYGUARD_HIDDEN or SCREEN_INTERACTIVE
                     isScreenOn = true
                     isLocked = false
                     syncState(ts)
                 }
-                "RESUME:${pkg.substringAfterLast('.')}"
             }
             UsageEvents.Event.USER_INTERACTION -> {
                 if (isScreenOn && !isLockscreenSurface) {
                     isLocked = false
                     syncState(ts)
                 }
-                null
             }
-            else -> null
-        }
-
-        if (label != null) {
-            if (recent.size >= 8) recent.removeFirst()
-            recent.addLast("$label@${timeFmt.format(Instant.ofEpochMilli(ts).atZone(zone))}")
         }
     }
 
     val isCurrentlyActive = powerManager.isInteractive && !keyguardManager.isKeyguardLocked
     val hasActiveSession = isCurrentlyActive && sessionStart != null && recordSession(rightNow)
 
-    Log.d(
-        "NotiTimeDebug",
-        "events=$eventCount interactive=${powerManager.isInteractive} locked=${keyguardManager.isKeyguardLocked} " +
-                "-> ${totalMillis / 60_000L}m (${intervals.size} intervals, active=$hasActiveSession) last=$recent"
-    )
-
     return TodayUsageData(totalMillis / 60_000L, intervals, hasActiveSession)
 }
 
-private fun currentTimeSafe(eventTs: Long, now: Long): Long = minOf(eventTs, now)
+fun getTodayScreenTimeMinutes(appContext: Context): Long =
+    getTodayUsageData(appContext).totalMinutes
 
-fun getTodayScreenTimeMinutes(appContext: Context): Long = getTodayUsageData(appContext).totalMinutes
+fun mergeCloseIntervals(raw: List<UsageInterval>): List<UsageInterval> {
+    if (raw.isEmpty()) return emptyList()
+    val sorted = raw.sortedBy { it.startMinuteOfDay }
+    val merged = mutableListOf(sorted.first())
+    for (i in 1 until sorted.size) {
+        val current = sorted[i]
+        val last = merged.last()
+        if (current.startMinuteOfDay - last.endMinuteOfDay <= 0.05f) {
+            merged[merged.lastIndex] = last.copy(
+                endMinuteOfDay = maxOf(last.endMinuteOfDay, current.endMinuteOfDay)
+            )
+        } else {
+            merged.add(current)
+        }
+    }
+    return merged
+}
 
 fun formatDuration(totalMinutes: Long): String {
     val h = totalMinutes / 60L
@@ -190,4 +215,17 @@ fun formatDurationApp(totalMinutes: Long): String {
         h > 0 -> "$h hr"
         else -> "$m min"
     }
+}
+
+fun formatMinuteOfDay(minuteOfDay: Int): String {
+    val totalMin = minuteOfDay.coerceIn(0, 1439)
+    val hour24 = totalMin / 60
+    val min = totalMin % 60
+    val period = if (hour24 < 12) "AM" else "PM"
+    val hour12 = when {
+        hour24 == 0 -> 12
+        hour24 > 12 -> hour24 - 12
+        else -> hour24
+    }
+    return "$hour12:${min.toString().padStart(2, '0')} $period"
 }
