@@ -1,6 +1,9 @@
 package com.example.notitime
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -21,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -61,6 +65,7 @@ import kotlin.math.roundToInt
 private enum class MenuSheetPage {
     MENU,
     HISTORY,
+    STYLES,
     GRADIENTS
 }
 
@@ -75,9 +80,7 @@ internal fun StatPill(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(11.dp),
         modifier = modifier
-            .clip(CircleShape)
-            .background(GlassFillBrush)
-            .border(0.65.dp, GlassBorderBrush, CircleShape)
+            .liquidGlass(CircleShape)
             .padding(horizontal = 18.dp, vertical = 14.dp)
     ) {
         Box(
@@ -109,11 +112,58 @@ internal fun StatPill(
 }
 
 @Composable
+internal fun GlassToggleSwitch(
+    checked: Boolean,
+    accentColor: Color,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 24.dp else 3.dp,
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "thumbOffset"
+    )
+    val trackTint by animateColorAsState(
+        targetValue = if (checked) accentColor.copy(alpha = 0.50f) else Color(0x20FFFFFF),
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "trackTint"
+    )
+    val thumbColor by animateColorAsState(
+        targetValue = if (checked) Color.White else Color(0xC2FFFFFF),
+        animationSpec = tween(200),
+        label = "thumbColor"
+    )
+
+    Box(
+        contentAlignment = Alignment.CenterStart,
+        modifier = modifier
+            .width(50.dp)
+            .height(28.dp)
+            .clip(CircleShape)
+            .background(trackTint)
+            .border(0.85.dp, GlassBorderBrush, CircleShape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { onCheckedChange(!checked) }
+    ) {
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffset)
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(thumbColor)
+        )
+    }
+}
+
+@Composable
 internal fun GlassPillInput(
     value: String,
     unit: String,
     maxDigits: Int = 2,
     onValueChange: (String) -> Unit,
+    onDone: () -> Unit = {},
     accentColor: Color,
     modifier: Modifier = Modifier
 ) {
@@ -126,10 +176,11 @@ internal fun GlassPillInput(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
         modifier = modifier
-            .height(50.dp)
-            .clip(CircleShape)
-            .background(GlassRecessedBrush)
-            .border(0.65.dp, GlassBorderBrush, CircleShape)
+            .height(48.dp)
+            .liquidGlass(
+                shape = CircleShape,
+                tint = GlassRecessedBrush
+            )
             .clickable(interactionSource = interactionSource, indication = null) {
                 focusRequester.requestFocus()
             }
@@ -144,7 +195,8 @@ internal fun GlassPillInput(
             textStyle = TextStyle(
                 color = TextPrimary,
                 fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                fontFeatureSettings = "tnum"
             ),
             keyboardOptions = KeyboardOptions(
                 keyboardType = KeyboardType.Number,
@@ -154,6 +206,7 @@ internal fun GlassPillInput(
                 onDone = {
                     focusManager.clearFocus()
                     keyboardController?.hide()
+                    onDone()
                 }
             ),
             cursorBrush = SolidColor(accentColor),
@@ -192,9 +245,7 @@ internal fun GlassPermissionBanner(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(BannerShape)
-            .background(GlassFillBrush)
-            .border(0.65.dp, GlassBorderBrush, BannerShape)
+            .liquidGlass(BannerShape)
             .padding(horizontal = 18.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -209,7 +260,7 @@ internal fun GlassPermissionBanner(
             modifier = Modifier
                 .clip(CircleShape)
                 .background(Brush.horizontalGradient(listOf(buttonStart, buttonEnd)))
-                .border(0.65.dp, ButtonSpecularBrush, CircleShape)
+                .border(0.9.dp, ButtonSpecularBrush, CircleShape)
                 .clickable(onClick = onClick)
                 .padding(horizontal = 18.dp, vertical = 9.dp)
         ) {
@@ -235,7 +286,7 @@ private fun GlassSheetRow(
             .fillMaxWidth()
             .clip(SheetRowShape)
             .background(GlassFillBrush)
-            .border(0.65.dp, GlassBorderBrush, SheetRowShape)
+            .border(0.85.dp, GlassBorderBrush, SheetRowShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 15.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -256,9 +307,12 @@ internal fun NotiTimeMenuSheet(
     selectedPresetIndex: Int,
     colors: AnimatedThemeColors,
     onSelectTheme: (Int) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    selectedFaceIndex: Int = 0,
+    onSelectFace: (Int) -> Unit = {}
 ) {
     val activePreset = MeshPresets[selectedPresetIndex]
+    val activeFace = DialStyleOptions[selectedFaceIndex.coerceIn(0, DialStyleOptions.lastIndex)]
     var sheetPage by remember { mutableStateOf(MenuSheetPage.MENU) }
 
     ModalBottomSheet(
@@ -303,6 +357,20 @@ internal fun NotiTimeMenuSheet(
                                 )
                             },
                             onClick = { sheetPage = MenuSheetPage.HISTORY }
+                        )
+
+                        GlassSheetRow(
+                            title = "Display Style",
+                            subtitle = "${activeFace.name} · ${activeFace.subtitle}",
+                            trailing = {
+                                Text(
+                                    text = "Change",
+                                    color = colors.secondary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            },
+                            onClick = { sheetPage = MenuSheetPage.STYLES }
                         )
 
                         GlassSheetRow(
@@ -353,7 +421,7 @@ internal fun NotiTimeMenuSheet(
                                             .fillMaxWidth()
                                             .clip(SheetRowShape)
                                             .background(GlassFillBrush)
-                                            .border(0.65.dp, GlassBorderBrush, SheetRowShape)
+                                            .border(0.85.dp, GlassBorderBrush, SheetRowShape)
                                             .padding(horizontal = 18.dp, vertical = 13.dp),
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
@@ -386,6 +454,52 @@ internal fun NotiTimeMenuSheet(
                         }
                     }
 
+                    MenuSheetPage.STYLES -> {
+                        SheetSubpageHeader(
+                            title = "Display Style",
+                            backColor = colors.secondary,
+                            onBack = { sheetPage = MenuSheetPage.MENU }
+                        )
+
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DialStyleOptions.forEachIndexed { index, option ->
+                                val isSelected = index == selectedFaceIndex
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(SheetRowShape)
+                                        .background(if (isSelected) GlassRecessedBrush else GlassFillBrush)
+                                        .border(
+                                            width = if (isSelected) 1.dp else 0.85.dp,
+                                            brush = if (isSelected) {
+                                                Brush.horizontalGradient(listOf(colors.buttonStart, colors.secondary))
+                                            } else {
+                                                GlassBorderBrush
+                                            },
+                                            shape = SheetRowShape
+                                        )
+                                        .clickable { onSelectFace(index) }
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column {
+                                        Text(option.name, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(option.subtitle, color = TextMuted, fontSize = 11.5.sp)
+                                    }
+                                    if (isSelected) {
+                                        Text(
+                                            text = "Active",
+                                            color = colors.secondary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     MenuSheetPage.GRADIENTS -> {
                         SheetSubpageHeader(
                             title = "Color Theme",
@@ -408,7 +522,7 @@ internal fun NotiTimeMenuSheet(
                                         .clip(SheetRowShape)
                                         .background(if (isSelected) GlassRecessedBrush else GlassFillBrush)
                                         .border(
-                                            width = if (isSelected) 1.dp else 0.65.dp,
+                                            width = if (isSelected) 1.dp else 0.85.dp,
                                             brush = if (isSelected) {
                                                 Brush.horizontalGradient(listOf(theme.buttonStart, theme.secondary))
                                             } else {

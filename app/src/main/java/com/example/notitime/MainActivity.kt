@@ -15,16 +15,10 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -54,7 +48,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -63,11 +56,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.example.notitime.ui.theme.NotiTimeTheme
+import kotlinx.coroutines.delay
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import kotlin.math.roundToInt
 
 private val DateHeaderFormatter = DateTimeFormatter.ofPattern("EEEE, d MMMM")
 
@@ -85,6 +80,7 @@ class MainActivity : ComponentActivity() {
     private var isTracking by mutableStateOf(false)
     private var reminderCount by mutableIntStateOf(0)
     private var selectedAccentIndex by mutableIntStateOf(0)
+    private var selectedFaceIndex by mutableIntStateOf(0)
     private var greeting by mutableStateOf("")
     private var todayLabel by mutableStateOf("")
     private var currentTimeMinutes by mutableFloatStateOf(0f)
@@ -133,6 +129,7 @@ class MainActivity : ComponentActivity() {
         alertMinutesInput = (savedTotal % 60L).toString()
         isTracking = prefs.getBoolean(NotiTimePrefs.KEY_IS_TRACKING, false)
         selectedAccentIndex = prefs.getInt(NotiTimePrefs.KEY_ACCENT_INDEX, 0).coerceIn(0, MeshPresets.lastIndex)
+        selectedFaceIndex = prefs.getInt("watch_face_index", 0).coerceIn(0, DialStyleOptions.lastIndex)
         refreshClockLabels()
 
         enableEdgeToEdge(
@@ -156,9 +153,31 @@ class MainActivity : ComponentActivity() {
                 } ?: 0
                 maxFromSessions.coerceIn(0, usageData.totalMinutes.toInt().coerceAtLeast(0))
             }
-            val averageSessionMin = remember(mergedSessions, usageData.totalMinutes) {
-                if (mergedSessions.isEmpty() || usageData.totalMinutes <= 0L) 0L
-                else usageData.totalMinutes / mergedSessions.size
+            val averageSessionMin = remember(mergedSessions) {
+                val realSessions = mergedSessions.filter {
+                    (it.endMinuteOfDay - it.startMinuteOfDay) >= 1f
+                }
+                if (realSessions.isEmpty()) 0L
+                else realSessions
+                    .map { (it.endMinuteOfDay - it.startMinuteOfDay) }
+                    .average()
+                    .roundToInt()
+                    .toLong()
+            }
+
+            // Auto-save interval edits ~0.9s after typing stops while tracking is On
+            LaunchedEffect(alertHoursInput, alertMinutesInput, isTracking) {
+                if (!isTracking) return@LaunchedEffect
+                val hours = alertHoursInput.toLongOrNull() ?: 0L
+                val mins = alertMinutesInput.toLongOrNull() ?: 0L
+                val rawTotal = hours * 60L + mins
+                if (rawTotal <= 0L) return@LaunchedEffect
+                val clamped = NotiTimePrefs.clampInterval(rawTotal)
+                if (clamped == savedIntervalMinutes) return@LaunchedEffect
+                delay(900L)
+                savedIntervalMinutes = clamped
+                prefs.edit().putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, clamped).apply()
+                startTrackingService(clamped)
             }
 
             val drawProgress = remember { Animatable(0f) }
@@ -186,15 +205,15 @@ class MainActivity : ComponentActivity() {
                                     .fillMaxWidth()
                                     .heightIn(min = maxHeight)
                                     .verticalScroll(rememberScrollState())
-                                    .padding(horizontal = 20.dp, vertical = 18.dp),
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
                                 verticalArrangement = Arrangement.SpaceBetween
                             ) {
-                                // Header + Permission Banners + 2x2 Stats
-                                Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                                // 1. Header + Optional Permission Banners
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(top = 4.dp),
+                                            .padding(top = 2.dp),
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.Top
                                     ) {
@@ -230,11 +249,9 @@ class MainActivity : ComponentActivity() {
                                         Box(
                                             contentAlignment = Alignment.Center,
                                             modifier = Modifier
-                                                .padding(top = 12.dp)
+                                                .padding(top = 10.dp)
                                                 .size(44.dp)
-                                                .clip(CircleShape)
-                                                .background(GlassFillBrush)
-                                                .border(0.65.dp, GlassBorderBrush, CircleShape)
+                                                .liquidGlass(CircleShape)
                                                 .clickable { showMenuSheet = true }
                                         ) {
                                             Column(
@@ -287,81 +304,110 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     }
+                                }
 
-                                    if (isUsageAllowed) {
-                                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
-                                                StatPill(
-                                                    label = "Total Time",
-                                                    value = formatDurationApp(usageData.totalMinutes),
-                                                    dotColor = colors.secondary,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                StatPill(
-                                                    label = "Longest",
-                                                    value = formatDurationApp(longestSessionMin.toLong()),
-                                                    dotColor = colors.accent,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                            }
-                                            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
-                                                StatPill(
-                                                    label = "Avg Session",
-                                                    value = formatDurationApp(averageSessionMin),
-                                                    dotColor = Color(0xE6FFFFFF),
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                StatPill(
-                                                    label = "Reminders",
-                                                    value = "$reminderCount ${if (reminderCount == 1) "time" else "times"}",
-                                                    dotColor = colors.secondary,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                            }
+                                // 2. 2x2 Stat Pills
+                                if (isUsageAllowed) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
+                                            StatPill(
+                                                label = "Total Time",
+                                                value = formatDurationApp(usageData.totalMinutes),
+                                                dotColor = colors.secondary,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            StatPill(
+                                                label = "Longest",
+                                                value = formatDurationApp(longestSessionMin.toLong()),
+                                                dotColor = colors.accent,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
+                                            StatPill(
+                                                label = "Avg Session",
+                                                value = formatDurationApp(averageSessionMin),
+                                                dotColor = Color(0xE6FFFFFF),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            StatPill(
+                                                label = "Reminders",
+                                                value = "$reminderCount ${if (reminderCount == 1) "time" else "times"}",
+                                                dotColor = colors.secondary,
+                                                modifier = Modifier.weight(1f)
+                                            )
                                         }
                                     }
                                 }
 
-                                // 24-Hour Dial
+                                // 3. Main Display Card (Classic Dial / Day Ribbon / Horizon Arc / Hour Matrix)
                                 if (isUsageAllowed) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 18.dp)
-                                    ) {
-                                        ModernChronoDial24h(
-                                            intervals = mergedSessions,
-                                            hasActiveSession = usageData.hasActiveSession,
-                                            sessionCount = mergedSessions.size,
-                                            totalMinutes = usageData.totalMinutes,
-                                            nowMinutes = { currentTimeMinutes },
-                                            accentColor = colors.accent,
-                                            secondaryColor = colors.secondary,
-                                            drawProgress = { drawProgress.value }
-                                        )
-                                    }
+                                    ModernChronoDial24h(
+                                        intervals = mergedSessions,
+                                        hasActiveSession = usageData.hasActiveSession,
+                                        sessionCount = mergedSessions.size,
+                                        totalMinutes = usageData.totalMinutes,
+                                        nowMinutes = { currentTimeMinutes },
+                                        accentColor = colors.accent,
+                                        secondaryColor = colors.secondary,
+                                        drawProgress = { drawProgress.value },
+                                        styleIndex = selectedFaceIndex
+                                    )
                                 }
 
-                                // Interval Controls Dock
+                                // 4. Minimal Auto-Save Controls Dock
                                 if (isUsageAllowed && isNotifAllowed) {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(DockShape)
-                                            .background(GlassFillBrush)
-                                            .border(0.65.dp, GlassBorderBrush, DockShape)
-                                            .padding(16.dp),
-                                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                                            .liquidGlass(DockShape)
+                                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(11.dp)
                                     ) {
-                                        Text(
-                                            text = "REMINDER INTERVAL",
-                                            color = TextMuted,
-                                            fontSize = 10.sp,
-                                            letterSpacing = 1.6.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(start = 10.dp, top = 2.dp)
-                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                                Text(
+                                                    text = "REMINDER INTERVAL",
+                                                    color = TextMuted,
+                                                    fontSize = 10.sp,
+                                                    letterSpacing = 1.6.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                Text(
+                                                    text = if (isTracking) "Auto-applies as you edit" else "Off",
+                                                    color = TextMuted.copy(alpha = 0.72f),
+                                                    fontSize = 11.5.sp
+                                                )
+                                            }
+
+                                            GlassToggleSwitch(
+                                                checked = isTracking,
+                                                accentColor = colors.accent,
+                                                onCheckedChange = { enable ->
+                                                    focusManager.clearFocus()
+                                                    keyboardController?.hide()
+                                                    if (enable) {
+                                                        val interval = applyAndNormalizeInterval()
+                                                        prefs.edit()
+                                                            .putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, interval)
+                                                            .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, true)
+                                                            .apply()
+                                                        isTracking = true
+                                                        startTrackingService(interval)
+                                                    } else {
+                                                        prefs.edit()
+                                                            .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, false)
+                                                            .apply()
+                                                        isTracking = false
+                                                        stopService(Intent(this@MainActivity, ScreenTimeService::class.java))
+                                                    }
+                                                }
+                                            )
+                                        }
 
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
@@ -373,6 +419,10 @@ class MainActivity : ComponentActivity() {
                                                 unit = "hr",
                                                 maxDigits = 2,
                                                 onValueChange = { alertHoursInput = it },
+                                                onDone = {
+                                                    val interval = applyAndNormalizeInterval()
+                                                    if (isTracking) startTrackingService(interval)
+                                                },
                                                 accentColor = colors.secondary,
                                                 modifier = Modifier.weight(1f)
                                             )
@@ -381,81 +431,13 @@ class MainActivity : ComponentActivity() {
                                                 unit = "min",
                                                 maxDigits = 3,
                                                 onValueChange = { alertMinutesInput = it },
+                                                onDone = {
+                                                    val interval = applyAndNormalizeInterval()
+                                                    if (isTracking) startTrackingService(interval)
+                                                },
                                                 accentColor = colors.secondary,
                                                 modifier = Modifier.weight(1f)
                                             )
-                                        }
-
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Box(
-                                                contentAlignment = Alignment.Center,
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(50.dp)
-                                                    .clip(CircleShape)
-                                                    .background(Brush.horizontalGradient(listOf(colors.buttonStart, colors.buttonEnd)))
-                                                    .border(0.65.dp, ButtonSpecularBrush, CircleShape)
-                                                    .clickable {
-                                                        focusManager.clearFocus()
-                                                        keyboardController?.hide()
-
-                                                        val hours = alertHoursInput.toLongOrNull() ?: 0L
-                                                        val mins = alertMinutesInput.toLongOrNull() ?: 0L
-                                                        val interval = NotiTimePrefs.clampInterval(hours * 60L + mins)
-
-                                                        savedIntervalMinutes = interval
-                                                        alertHoursInput = (interval / 60L).toString()
-                                                        alertMinutesInput = (interval % 60L).toString()
-
-                                                        prefs.edit()
-                                                            .putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, interval)
-                                                            .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, true)
-                                                            .apply()
-                                                        isTracking = true
-                                                        startTrackingService(interval)
-                                                    }
-                                            ) {
-                                                Text(
-                                                    text = if (isTracking) "Update" else "Start",
-                                                    color = colors.onButton,
-                                                    fontSize = 14.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-
-                                            AnimatedVisibility(
-                                                visible = isTracking,
-                                                enter = fadeIn(tween(200)) + expandHorizontally(tween(240)),
-                                                exit = fadeOut(tween(150)) + shrinkHorizontally(tween(200))
-                                            ) {
-                                                Box(
-                                                    contentAlignment = Alignment.Center,
-                                                    modifier = Modifier
-                                                        .height(50.dp)
-                                                        .clip(CircleShape)
-                                                        .background(GlassRecessedBrush)
-                                                        .border(0.65.dp, GlassBorderBrush, CircleShape)
-                                                        .clickable {
-                                                            focusManager.clearFocus()
-                                                            keyboardController?.hide()
-                                                            stopService(Intent(this@MainActivity, ScreenTimeService::class.java))
-                                                            prefs.edit().putBoolean(NotiTimePrefs.KEY_IS_TRACKING, false).apply()
-                                                            isTracking = false
-                                                        }
-                                                        .padding(horizontal = 24.dp)
-                                                ) {
-                                                    Text(
-                                                        text = "Stop",
-                                                        color = TextPrimary,
-                                                        fontSize = 14.sp,
-                                                        fontWeight = FontWeight.SemiBold
-                                                    )
-                                                }
-                                            }
                                         }
                                     }
                                 }
@@ -471,6 +453,11 @@ class MainActivity : ComponentActivity() {
                                     selectedAccentIndex = index
                                     prefs.edit().putInt(NotiTimePrefs.KEY_ACCENT_INDEX, index).apply()
                                 },
+                                selectedFaceIndex = selectedFaceIndex,
+                                onSelectFace = { index ->
+                                    selectedFaceIndex = index
+                                    prefs.edit().putInt("watch_face_index", index).apply()
+                                },
                                 onDismiss = { showMenuSheet = false }
                             )
                         }
@@ -480,15 +467,39 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun applyAndNormalizeInterval(): Long {
+        val hours = alertHoursInput.toLongOrNull() ?: 0L
+        val mins = alertMinutesInput.toLongOrNull() ?: 0L
+        val interval = NotiTimePrefs.clampInterval(hours * 60L + mins)
+        savedIntervalMinutes = interval
+        alertHoursInput = (interval / 60L).toString()
+        alertMinutesInput = (interval % 60L).toString()
+        prefs.edit().putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, interval).apply()
+        return interval
+    }
+
     override fun onResume() {
         super.onResume()
         refreshDashboardData()
 
-        if (isTracking && isUsageAllowed && isNotifAllowed && !ScreenTimeService.isRunning) {
-            val interval = NotiTimePrefs.clampInterval(
-                prefs.getLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, NotiTimePrefs.DEFAULT_INTERVAL_MINUTES)
-            )
-            startTrackingService(interval)
+        if (isTracking && isUsageAllowed && isNotifAllowed) {
+            if (!ScreenTimeService.isRunning) {
+                val interval = NotiTimePrefs.clampInterval(
+                    prefs.getLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, NotiTimePrefs.DEFAULT_INTERVAL_MINUTES)
+                )
+                startTrackingService(interval)
+            } else {
+                try {
+                    ContextCompat.startForegroundService(
+                        this,
+                        Intent(this, ScreenTimeService::class.java).apply {
+                            action = ScreenTimeService.ACTION_REPOST_LIVE
+                        }
+                    )
+                } catch (_: Exception) {
+                    // Retry on next resume
+                }
+            }
         }
 
         refreshHandler.removeCallbacks(liveClockTask)
@@ -514,8 +525,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startTrackingService(intervalMinutes: Long) {
+        val initialMinutes = if (usageData.totalMinutes > 0L || usageData.intervals.isNotEmpty()) {
+            usageData.totalMinutes
+        } else {
+            -1L
+        }
         val intent = Intent(this, ScreenTimeService::class.java)
             .putExtra(NotiTimePrefs.KEY_INTERVAL_MINUTES, intervalMinutes)
+            .putExtra("initial_minutes", initialMinutes)
         try {
             ContextCompat.startForegroundService(this, intent)
         } catch (_: Exception) {

@@ -1,5 +1,6 @@
 package com.example.notitime
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,15 +11,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
-import android.graphics.Typeface
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.text.SpannableString
-import android.text.Spanned
-import android.text.style.StyleSpan
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import java.time.LocalDate
 import java.util.concurrent.Executors
@@ -26,7 +24,7 @@ import java.util.concurrent.RejectedExecutionException
 
 class ScreenTimeService : Service() {
 
-    private val silentChannelId = "notitime_live"
+    private val silentChannelId = "notitime_live_v3"
     private val alertChannelId = "notitime_alert"
     private val liveNotifId = 1
     private val alertNotifId = 2
@@ -76,8 +74,16 @@ class ScreenTimeService : Service() {
     override fun onCreate() {
         super.onCreate()
         val notifManager = getSystemService(NotificationManager::class.java)
+        notifManager?.deleteNotificationChannel("notitime_live")
+        notifManager?.deleteNotificationChannel("notitime_live_v2")
         notifManager?.createNotificationChannel(
-            NotificationChannel(silentChannelId, "Live Screen Time", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(
+                silentChannelId,
+                "Live Screen Time",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                setShowBadge(false)
+            }
         )
         notifManager?.createNotificationChannel(
             NotificationChannel(alertChannelId, "Interval Alerts", NotificationManager.IMPORTANCE_HIGH)
@@ -92,6 +98,32 @@ class ScreenTimeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val isRepost = intent?.action == ACTION_REPOST_LIVE
+        val isTrackingEnabled = prefs.getBoolean(NotiTimePrefs.KEY_IS_TRACKING, false)
+        if (isRepost && (isRunning || !isTrackingEnabled)) {
+            val today = LocalDate.now().toString()
+            val cached = if (prefs.getString(NotiTimePrefs.KEY_LAST_USED_DATE, null) == today) {
+                prefs.getLong(NotiTimePrefs.KEY_LAST_USED_MINUTES, 0L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val reminders = getTodayReminderCount(today)
+            val hasAccess = hasUsageAccess(this)
+            val notif = if (hasAccess) {
+                buildNotif(cached, reminders, isAlert = false)
+            } else {
+                buildPermissionMissingNotif()
+            }
+            promoteToForeground(notif)
+            if (!isRunning) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            lastShownMinutes = if (hasAccess) cached else -1L
+            lastShownReminders = if (hasAccess) reminders else -1
+            return START_STICKY
+        }
+
         val savedInterval = prefs.getLong(
             NotiTimePrefs.KEY_INTERVAL_MINUTES,
             NotiTimePrefs.DEFAULT_INTERVAL_MINUTES
@@ -100,26 +132,33 @@ class ScreenTimeService : Service() {
             ?: savedInterval
         alertIntervalMinutes = NotiTimePrefs.clampInterval(chosenInterval)
         hasSeededAlertBlock = false
-        lastShownMinutes = -1L
-        lastShownReminders = -1
 
         val today = LocalDate.now().toString()
         lastAlertDate = today
-        val cachedMinutes = if (prefs.getString(NotiTimePrefs.KEY_LAST_USED_DATE, null) == today) {
+        val passedMinutes = intent?.getLongExtra("initial_minutes", -1L) ?: -1L
+        val cachedMinutes = if (passedMinutes >= 0L) {
+            passedMinutes
+        } else if (prefs.getString(NotiTimePrefs.KEY_LAST_USED_DATE, null) == today) {
             prefs.getLong(NotiTimePrefs.KEY_LAST_USED_MINUTES, 0L).coerceAtLeast(0L)
         } else {
             0L
         }
 
-        val initialNotif = if (hasUsageAccess(this)) {
-            buildNotif(cachedMinutes, getTodayReminderCount(today), isAlert = false)
+        val initialReminders = getTodayReminderCount(today)
+        val hasAccess = hasUsageAccess(this)
+        val initialNotif = if (hasAccess) {
+            buildNotif(cachedMinutes, initialReminders, isAlert = false)
         } else {
             buildPermissionMissingNotif()
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(liveNotifId, initialNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        promoteToForeground(initialNotif)
+
+        if (hasAccess) {
+            lastShownMinutes = cachedMinutes
+            lastShownReminders = initialReminders
         } else {
-            startForeground(liveNotifId, initialNotif)
+            lastShownMinutes = -1L
+            lastShownReminders = -1
         }
 
         isServiceDestroyed = false
@@ -132,6 +171,14 @@ class ScreenTimeService : Service() {
             updateTimer.postDelayed(refreshTask, 60_000L)
         }
         return START_STICKY
+    }
+
+    private fun promoteToForeground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(liveNotifId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(liveNotifId, notification)
+        }
     }
 
     private fun updateNotification() {
@@ -248,40 +295,87 @@ class ScreenTimeService : Service() {
         )
     }
 
+    private fun repostLiveIntent(): PendingIntent {
+        val intent = Intent(this, ScreenTimeService::class.java).apply {
+            action = ACTION_REPOST_LIVE
+        }
+        return PendingIntent.getForegroundService(
+            this,
+            99,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     private fun buildPermissionMissingNotif(): Notification {
         return NotificationCompat.Builder(this, silentChannelId)
             .setContentTitle("Usage access needed")
             .setContentText("Open NotiTime to re-enable Usage Access")
-            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setSmallIcon(R.drawable.ic_notitime)
             .setContentIntent(openAppPendingIntent())
+            .setDeleteIntent(repostLiveIntent())
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setOngoing(true)
+            .setSilent(true)
             .setOnlyAlertOnce(true)
             .build()
     }
 
     private fun buildNotif(usedMinutes: Long, reminderCount: Int, isAlert: Boolean): Notification {
         val chosenChannel = if (isAlert) alertChannelId else silentChannelId
-        val titleText = if (isAlert) "Time Check!" else "Today's Screen Time"
-        val timeLabel = if (reminderCount == 1) "time" else "times"
-
         val durationText = formatDuration(usedMinutes)
-        val styledBody = SpannableString(durationText).apply {
-            setSpan(StyleSpan(Typeface.BOLD), 0, durationText.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
+        val titleText = if (isAlert) "$durationText today" else "Screen Time · $durationText"
+        val timeLabel = if (reminderCount == 1) "time" else "times"
 
         return NotificationCompat.Builder(this, chosenChannel)
             .setContentTitle(titleText)
-            .setContentText(styledBody)
-            .setSubText("Reminded $reminderCount $timeLabel")
-            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentText("Reminded $reminderCount $timeLabel")
+            .setSmallIcon(R.drawable.ic_notitime)
             .setContentIntent(openAppPendingIntent())
             .setPriority(if (isAlert) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setOngoing(!isAlert)
             .setAutoCancel(isAlert)
+            .setSilent(!isAlert)
             .setOnlyAlertOnce(!isAlert)
-            .apply { if (isAlert) setTimeoutAfter(5_000L) }
+            .apply {
+                if (isAlert) {
+                    setTimeoutAfter(5_000L)
+                } else {
+                    setDeleteIntent(repostLiveIntent())
+                }
+            }
             .build()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (prefs.getBoolean(NotiTimePrefs.KEY_IS_TRACKING, false) &&
+            hasUsageAccess(this) &&
+            hasNotificationPermission(this)
+        ) {
+            val interval = NotiTimePrefs.clampInterval(
+                prefs.getLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, NotiTimePrefs.DEFAULT_INTERVAL_MINUTES)
+            )
+            val restartIntent = Intent(applicationContext, ScreenTimeService::class.java)
+                .putExtra(NotiTimePrefs.KEY_INTERVAL_MINUTES, interval)
+            val pi = PendingIntent.getForegroundService(
+                applicationContext,
+                100,
+                restartIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            try {
+                getSystemService(AlarmManager::class.java)?.set(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    SystemClock.elapsedRealtime() + 1_000L,
+                    pi
+                )
+            } catch (_: Exception) {
+                // OS blocked reschedule
+            }
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
@@ -301,6 +395,8 @@ class ScreenTimeService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        const val ACTION_REPOST_LIVE = "com.example.notitime.REPOST_LIVE"
+
         @Volatile
         var isRunning = false
     }
