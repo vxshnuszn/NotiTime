@@ -15,27 +15,29 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -44,14 +46,16 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -85,6 +89,14 @@ class MainActivity : ComponentActivity() {
     private var todayLabel by mutableStateOf("")
     private var currentTimeMinutes by mutableFloatStateOf(0f)
     private var lastCheckedDate by mutableStateOf(LocalDate.now().toString())
+
+    private var savedPastDates by mutableStateOf<List<LocalDate>>(emptyList())
+    private var viewingPastDate by mutableStateOf<LocalDate?>(null)
+    private var pastDayRecord by mutableStateOf<DailyRecord?>(null)
+    private var isLoadingPastDay by mutableStateOf(false)
+
+    @Volatile
+    private var lastBackfilledDate: LocalDate? = null
 
     @Volatile
     private var isRefreshingUsage = false
@@ -140,12 +152,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             val focusManager = LocalFocusManager.current
             val keyboardController = LocalSoftwareKeyboardController.current
-            val colors = rememberAnimatedTheme(MeshPresets[selectedAccentIndex])
+            val colors = rememberAnimatedTheme(MeshPresets[selectedAccentIndex.coerceIn(0, MeshPresets.lastIndex)])
+            val isKeyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
-            var showMenuSheet by remember { mutableStateOf(false) }
+            var selectedTab by rememberSaveable { mutableStateOf(AppTab.HOME) }
 
             val mergedSessions = remember(usageData.intervals) {
                 mergeCloseIntervals(usageData.intervals)
+            }
+            val insights = remember(usageData.intervals) {
+                computePickupInsights(usageData.intervals)
             }
             val longestSessionMin = remember(mergedSessions, usageData.totalMinutes) {
                 val maxFromSessions = mergedSessions.maxOfOrNull {
@@ -165,7 +181,6 @@ class MainActivity : ComponentActivity() {
                     .toLong()
             }
 
-            // Auto-save interval edits ~0.9s after typing stops while tracking is On
             LaunchedEffect(alertHoursInput, alertMinutesInput, isTracking) {
                 if (!isTracking) return@LaunchedEffect
                 val hours = alertHoursInput.toLongOrNull() ?: 0L
@@ -191,39 +206,35 @@ class MainActivity : ComponentActivity() {
 
             NotiTimeTheme {
                 MeshBackground(colors = colors) {
-                    Scaffold(
-                        containerColor = Color.Transparent,
-                        modifier = Modifier.fillMaxSize()
-                    ) { innerPadding ->
-                        BoxWithConstraints(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(innerPadding)
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = maxHeight)
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                                verticalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                // 1. Header + Optional Permission Banners
-                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    Row(
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        AnimatedContent(
+                            targetState = selectedTab,
+                            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+                            label = "tabTransition",
+                            modifier = Modifier.fillMaxSize()
+                        ) { tab ->
+                            when (tab) {
+                                AppTab.HOME -> {
+                                    Column(
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 2.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.Top
+                                            .fillMaxSize()
+                                            .statusBarsPadding()
+                                            .imePadding()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(horizontal = 16.dp)
+                                            .navigationBarsPadding()
+                                            .padding(top = 14.dp, bottom = 104.dp),
+                                        verticalArrangement = Arrangement.spacedBy(14.dp)
                                     ) {
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             Text(
-                                                text = todayLabel,
+                                                text = "TODAY · $todayLabel",
                                                 color = TextMuted,
                                                 fontSize = 11.sp,
                                                 letterSpacing = 1.4.sp,
-                                                fontWeight = FontWeight.SemiBold
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
                                                 text = greeting,
@@ -246,225 +257,368 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
 
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .padding(top = 10.dp)
-                                                .size(44.dp)
-                                                .liquidGlass(CircleShape)
-                                                .clickable { showMenuSheet = true }
+                                        if (!isUsageAllowed ||
+                                            (!isNotifAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) ||
+                                            !isBatteryUnrestricted
                                         ) {
-                                            Column(
-                                                verticalArrangement = Arrangement.spacedBy(5.dp),
-                                                horizontalAlignment = Alignment.End
-                                            ) {
-                                                Box(Modifier.width(17.dp).height(1.8.dp).clip(CircleShape).background(TextPrimary))
-                                                Box(Modifier.width(11.dp).height(1.8.dp).clip(CircleShape).background(TextPrimary))
+                                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                if (!isUsageAllowed) {
+                                                    GlassPermissionBanner(
+                                                        title = "Usage Access",
+                                                        description = "Needed to map today's phone activity.",
+                                                        buttonText = "Grant",
+                                                        buttonStart = colors.buttonStart,
+                                                        buttonEnd = colors.buttonEnd,
+                                                        onButtonColor = colors.onButton,
+                                                        onClick = ::openUsageAccessSettings
+                                                    )
+                                                }
+                                                if (!isNotifAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                    GlassPermissionBanner(
+                                                        title = "Notifications",
+                                                        description = "Needed for the persistent bar and alerts.",
+                                                        buttonText = "Allow",
+                                                        buttonStart = colors.buttonStart,
+                                                        buttonEnd = colors.buttonEnd,
+                                                        onButtonColor = colors.onButton,
+                                                        onClick = { askNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                                                    )
+                                                }
+                                                if (!isBatteryUnrestricted) {
+                                                    GlassPermissionBanner(
+                                                        title = "Background Battery",
+                                                        description = "Set to Unrestricted so One UI doesn't kill tracking.",
+                                                        buttonText = "Allow",
+                                                        buttonStart = colors.buttonStart,
+                                                        buttonEnd = colors.buttonEnd,
+                                                        onButtonColor = colors.onButton,
+                                                        onClick = ::openBatterySettings
+                                                    )
+                                                }
                                             }
                                         }
-                                    }
 
-                                    if (!isUsageAllowed ||
-                                        (!isNotifAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) ||
-                                        !isBatteryUnrestricted
-                                    ) {
-                                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                            if (!isUsageAllowed) {
-                                                GlassPermissionBanner(
-                                                    title = "Usage Access",
-                                                    description = "Needed to map today's phone activity.",
-                                                    buttonText = "Grant",
-                                                    buttonStart = colors.buttonStart,
-                                                    buttonEnd = colors.buttonEnd,
-                                                    onButtonColor = colors.onButton,
-                                                    onClick = ::openUsageAccessSettings
+                                        if (isUsageAllowed) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
+                                                    StatPill(
+                                                        label = "Total Time",
+                                                        value = formatDurationApp(usageData.totalMinutes),
+                                                        dotColor = colors.secondary,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    StatPill(
+                                                        label = "Longest",
+                                                        value = formatDurationApp(longestSessionMin.toLong()),
+                                                        dotColor = colors.accent,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                }
+                                                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
+                                                    StatPill(
+                                                        label = "Avg Session",
+                                                        value = formatDurationApp(averageSessionMin),
+                                                        dotColor = Color(0xE6FFFFFF),
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    StatPill(
+                                                        label = "Reminders",
+                                                        value = "$reminderCount ${if (reminderCount == 1) "time" else "times"}",
+                                                        dotColor = colors.secondary,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                }
+                                                ElapsedDayRow(
+                                                    totalMinutes = usageData.totalMinutes,
+                                                    elapsedMinutes = currentTimeMinutes,
+                                                    colors = colors
                                                 )
                                             }
-                                            if (!isNotifAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                                GlassPermissionBanner(
-                                                    title = "Notifications",
-                                                    description = "Needed for the persistent bar and alerts.",
-                                                    buttonText = "Allow",
-                                                    buttonStart = colors.buttonStart,
-                                                    buttonEnd = colors.buttonEnd,
-                                                    onButtonColor = colors.onButton,
-                                                    onClick = { askNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
-                                                )
-                                            }
-                                            if (!isBatteryUnrestricted) {
-                                                GlassPermissionBanner(
-                                                    title = "Background Battery",
-                                                    description = "Set to Unrestricted so One UI doesn't kill tracking.",
-                                                    buttonText = "Allow",
-                                                    buttonStart = colors.buttonStart,
-                                                    buttonEnd = colors.buttonEnd,
-                                                    onButtonColor = colors.onButton,
-                                                    onClick = ::openBatterySettings
-                                                )
-                                            }
+
+                                            ModernChronoDial24h(
+                                                intervals = mergedSessions,
+                                                hasActiveSession = usageData.hasActiveSession,
+                                                sessionCount = mergedSessions.size,
+                                                totalMinutes = usageData.totalMinutes,
+                                                nowMinutes = { currentTimeMinutes },
+                                                accentColor = colors.accent,
+                                                secondaryColor = colors.secondary,
+                                                drawProgress = { drawProgress.value },
+                                                styleIndex = selectedFaceIndex
+                                            )
                                         }
+
+                                        ReminderIntervalCard(
+                                            isTracking = isTracking,
+                                            isUsageAllowed = isUsageAllowed,
+                                            isNotifAllowed = isNotifAllowed,
+                                            alertHoursInput = alertHoursInput,
+                                            alertMinutesInput = alertMinutesInput,
+                                            savedIntervalMinutes = savedIntervalMinutes,
+                                            onHoursChange = { alertHoursInput = it },
+                                            onMinutesChange = { alertMinutesInput = it },
+                                            onIntervalDone = {
+                                                val interval = applyAndNormalizeInterval()
+                                                if (isTracking) startTrackingService(interval)
+                                            },
+                                            onToggleTracking = { enable ->
+                                                focusManager.clearFocus()
+                                                keyboardController?.hide()
+                                                if (enable) {
+                                                    val interval = applyAndNormalizeInterval()
+                                                    prefs.edit()
+                                                        .putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, interval)
+                                                        .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, true)
+                                                        .apply()
+                                                    isTracking = true
+                                                    startTrackingService(interval)
+                                                } else {
+                                                    prefs.edit()
+                                                        .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, false)
+                                                        .apply()
+                                                    isTracking = false
+                                                    stopService(Intent(this@MainActivity, ScreenTimeService::class.java))
+                                                }
+                                            },
+                                            colors = colors
+                                        )
                                     }
                                 }
 
-                                // 2. 2x2 Stat Pills
-                                if (isUsageAllowed) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
-                                            StatPill(
-                                                label = "Total Time",
-                                                value = formatDurationApp(usageData.totalMinutes),
-                                                dotColor = colors.secondary,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            StatPill(
-                                                label = "Longest",
-                                                value = formatDurationApp(longestSessionMin.toLong()),
-                                                dotColor = colors.accent,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                        }
-                                        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
-                                            StatPill(
-                                                label = "Avg Session",
-                                                value = formatDurationApp(averageSessionMin),
-                                                dotColor = Color(0xE6FFFFFF),
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            StatPill(
-                                                label = "Reminders",
-                                                value = "$reminderCount ${if (reminderCount == 1) "time" else "times"}",
-                                                dotColor = colors.secondary,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                        }
-                                    }
-                                }
-
-                                // 3. Main Display Card (Classic Dial / Day Ribbon / Horizon Arc / Hour Matrix)
-                                if (isUsageAllowed) {
-                                    ModernChronoDial24h(
-                                        intervals = mergedSessions,
-                                        hasActiveSession = usageData.hasActiveSession,
-                                        sessionCount = mergedSessions.size,
-                                        totalMinutes = usageData.totalMinutes,
-                                        nowMinutes = { currentTimeMinutes },
-                                        accentColor = colors.accent,
-                                        secondaryColor = colors.secondary,
-                                        drawProgress = { drawProgress.value },
-                                        styleIndex = selectedFaceIndex
-                                    )
-                                }
-
-                                // 4. Minimal Auto-Save Controls Dock
-                                if (isUsageAllowed && isNotifAllowed) {
+                                AppTab.INSIGHTS -> {
                                     Column(
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .liquidGlass(DockShape)
-                                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                                        verticalArrangement = Arrangement.spacedBy(11.dp)
+                                            .fillMaxSize()
+                                            .statusBarsPadding()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(horizontal = 16.dp)
+                                            .navigationBarsPadding()
+                                            .padding(top = 14.dp, bottom = 104.dp),
+                                        verticalArrangement = Arrangement.spacedBy(14.dp)
                                     ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                                Text(
-                                                    text = "REMINDER INTERVAL",
-                                                    color = TextMuted,
-                                                    fontSize = 10.sp,
-                                                    letterSpacing = 1.6.sp,
-                                                    fontWeight = FontWeight.SemiBold
-                                                )
-                                                Text(
-                                                    text = if (isTracking) "Auto-applies as you edit" else "Off",
-                                                    color = TextMuted.copy(alpha = 0.72f),
-                                                    fontSize = 11.5.sp
-                                                )
-                                            }
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = todayLabel,
+                                                color = TextMuted,
+                                                fontSize = 11.sp,
+                                                letterSpacing = 1.4.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "Insights",
+                                                color = TextPrimary,
+                                                fontSize = 31.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                letterSpacing = (-0.5).sp
+                                            )
+                                            Text(
+                                                text = "${insights.totalPickups} ${if (insights.totalPickups == 1) "pickup" else "pickups"} today",
+                                                color = TextMuted,
+                                                fontSize = 13.sp
+                                            )
+                                        }
 
-                                            GlassToggleSwitch(
-                                                checked = isTracking,
+                                        if (!isUsageAllowed) {
+                                            GlassPermissionBanner(
+                                                title = "Usage Access",
+                                                description = "Grant access to view pickups and session insights.",
+                                                buttonText = "Grant",
+                                                buttonStart = colors.buttonStart,
+                                                buttonEnd = colors.buttonEnd,
+                                                onButtonColor = colors.onButton,
+                                                onClick = ::openUsageAccessSettings
+                                            )
+                                        } else {
+                                            InsightsTabContent(
+                                                insights = insights,
                                                 accentColor = colors.accent,
-                                                onCheckedChange = { enable ->
-                                                    focusManager.clearFocus()
-                                                    keyboardController?.hide()
-                                                    if (enable) {
-                                                        val interval = applyAndNormalizeInterval()
-                                                        prefs.edit()
-                                                            .putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, interval)
-                                                            .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, true)
-                                                            .apply()
-                                                        isTracking = true
-                                                        startTrackingService(interval)
-                                                    } else {
-                                                        prefs.edit()
-                                                            .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, false)
-                                                            .apply()
-                                                        isTracking = false
-                                                        stopService(Intent(this@MainActivity, ScreenTimeService::class.java))
-                                                    }
-                                                }
+                                                secondaryColor = colors.secondary
+                                            )
+                                        }
+                                    }
+                                }
+
+                                AppTab.HISTORY -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .statusBarsPadding()
+                                            .padding(horizontal = 16.dp)
+                                            .padding(top = 14.dp)
+                                    ) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = todayLabel,
+                                                color = TextMuted,
+                                                fontSize = 11.sp,
+                                                letterSpacing = 1.4.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "History",
+                                                color = TextPrimary,
+                                                fontSize = 31.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                letterSpacing = (-0.5).sp
+                                            )
+                                            Text(
+                                                text = "${mergedSessions.size} ${if (mergedSessions.size == 1) "session" else "sessions"} recorded",
+                                                color = TextMuted,
+                                                fontSize = 13.sp
                                             )
                                         }
 
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            GlassPillInput(
-                                                value = alertHoursInput,
-                                                unit = "hr",
-                                                maxDigits = 2,
-                                                onValueChange = { alertHoursInput = it },
-                                                onDone = {
-                                                    val interval = applyAndNormalizeInterval()
-                                                    if (isTracking) startTrackingService(interval)
-                                                },
-                                                accentColor = colors.secondary,
-                                                modifier = Modifier.weight(1f)
+                                        Spacer(modifier = Modifier.height(14.dp))
+
+                                        if (!isUsageAllowed) {
+                                            GlassPermissionBanner(
+                                                title = "Usage Access",
+                                                description = "Grant access to see today's session history.",
+                                                buttonText = "Grant",
+                                                buttonStart = colors.buttonStart,
+                                                buttonEnd = colors.buttonEnd,
+                                                onButtonColor = colors.onButton,
+                                                onClick = ::openUsageAccessSettings
                                             )
-                                            GlassPillInput(
-                                                value = alertMinutesInput,
-                                                unit = "min",
-                                                maxDigits = 3,
-                                                onValueChange = { alertMinutesInput = it },
-                                                onDone = {
-                                                    val interval = applyAndNormalizeInterval()
-                                                    if (isTracking) startTrackingService(interval)
-                                                },
-                                                accentColor = colors.secondary,
-                                                modifier = Modifier.weight(1f)
+                                        } else {
+                                            HistoryTabContent(
+                                                intervals = usageData.intervals,
+                                                accentColor = colors.accent,
+                                                modifier = Modifier
+                                                    .weight(1f, fill = false)
+                                                    .navigationBarsPadding()
+                                                    .padding(bottom = 98.dp)
                                             )
                                         }
+                                    }
+                                }
+
+                                AppTab.SETTINGS -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .statusBarsPadding()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(horizontal = 16.dp)
+                                            .navigationBarsPadding()
+                                            .padding(top = 14.dp, bottom = 104.dp),
+                                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                                    ) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = todayLabel,
+                                                color = TextMuted,
+                                                fontSize = 11.sp,
+                                                letterSpacing = 1.4.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "Settings",
+                                                color = TextPrimary,
+                                                fontSize = 31.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                letterSpacing = (-0.5).sp
+                                            )
+                                            Text(
+                                                text = "Display style, themes, past days & permissions",
+                                                color = TextMuted,
+                                                fontSize = 13.sp
+                                            )
+                                        }
+
+                                        SettingsTabContent(
+                                            selectedFaceIndex = selectedFaceIndex,
+                                            onSelectFace = { index ->
+                                                selectedFaceIndex = index
+                                                prefs.edit().putInt("watch_face_index", index).apply()
+                                            },
+                                            selectedPresetIndex = selectedAccentIndex,
+                                            onSelectTheme = { index ->
+                                                selectedAccentIndex = index
+                                                prefs.edit().putInt(NotiTimePrefs.KEY_ACCENT_INDEX, index).apply()
+                                            },
+                                            savedPastDates = savedPastDates,
+                                            onSelectPastDate = ::openPastDate,
+                                            colors = colors,
+                                            isUsageAllowed = isUsageAllowed,
+                                            isNotifAllowed = isNotifAllowed,
+                                            isBatteryUnrestricted = isBatteryUnrestricted,
+                                            onRequestUsageAccess = ::openUsageAccessSettings,
+                                            onRequestNotifPermission = {
+                                                askNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                            },
+                                            onRequestBatteryUnrestricted = ::openBatterySettings
+                                        )
                                     }
                                 }
                             }
                         }
 
-                        if (showMenuSheet) {
-                            NotiTimeMenuSheet(
-                                sessions = mergedSessions,
-                                selectedPresetIndex = selectedAccentIndex,
+                        if (!isKeyboardOpen) {
+                            FloatingBottomTabBar(
+                                selectedTab = selectedTab,
+                                onSelectTab = { tab ->
+                                    if (tab != AppTab.HOME) {
+                                        focusManager.clearFocus()
+                                        keyboardController?.hide()
+                                    }
+                                    if (tab != AppTab.SETTINGS) {
+                                        clearPastDayView()
+                                    }
+                                    selectedTab = tab
+                                },
+                                accentColor = colors.accent,
+                                modifier = Modifier.align(Alignment.BottomCenter)
+                            )
+                        }
+
+                        val activePastDate = viewingPastDate
+                        if (activePastDate != null) {
+                            PastDayHistoryDialog(
+                                date = activePastDate,
+                                record = pastDayRecord,
+                                isLoading = isLoadingPastDay,
+                                hasUsageAccess = isUsageAllowed,
                                 colors = colors,
-                                onSelectTheme = { index ->
-                                    selectedAccentIndex = index
-                                    prefs.edit().putInt(NotiTimePrefs.KEY_ACCENT_INDEX, index).apply()
-                                },
-                                selectedFaceIndex = selectedFaceIndex,
-                                onSelectFace = { index ->
-                                    selectedFaceIndex = index
-                                    prefs.edit().putInt("watch_face_index", index).apply()
-                                },
-                                onDismiss = { showMenuSheet = false }
+                                onDismiss = ::clearPastDayView
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    private fun openPastDate(date: LocalDate) {
+        viewingPastDate = date
+        pastDayRecord = null
+        isLoadingPastDay = true
+        val appCtx = applicationContext
+        try {
+            bgExecutor.execute {
+                val loaded = loadDayHistory(appCtx, date)
+                val todayDate = LocalDate.now()
+                val pastDates = DailyHistoryStore.getAvailableDates(appCtx)
+                    .filter { it.isBefore(todayDate) }
+                refreshHandler.post {
+                    if (!isFinishing && !isDestroyed) {
+                        savedPastDates = pastDates
+                        if (viewingPastDate == date) {
+                            pastDayRecord = loaded
+                            isLoadingPastDay = false
+                        }
+                    }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            isLoadingPastDay = false
+        }
+    }
+
+    private fun clearPastDayView() {
+        viewingPastDate = null
+        pastDayRecord = null
+        isLoadingPastDay = false
     }
 
     private fun applyAndNormalizeInterval(): Long {
@@ -569,28 +723,62 @@ class MainActivity : ComponentActivity() {
     private fun refreshDashboardData() {
         refreshClockLabels()
 
-        val today = LocalDate.now().toString()
+        val todayDate = LocalDate.now()
+        val today = todayDate.toString()
         lastCheckedDate = today
         val savedDate = prefs.getString(NotiTimePrefs.KEY_REMINDER_DATE, null)
-        reminderCount = if (savedDate == today) prefs.getInt(NotiTimePrefs.KEY_REMINDER_COUNT, 0) else 0
+        val todayReminders = if (savedDate == today) prefs.getInt(NotiTimePrefs.KEY_REMINDER_COUNT, 0) else 0
+        reminderCount = todayReminders
 
         val usageAllowed = hasUsageAccess(this)
         isUsageAllowed = usageAllowed
         if (!usageAllowed) {
             usageData = TodayUsageData(0L, emptyList(), false)
+            if (!bgExecutor.isShutdown) {
+                val appCtx = applicationContext
+                try {
+                    bgExecutor.execute {
+                        val pastDates = DailyHistoryStore.getAvailableDates(appCtx)
+                            .filter { it.isBefore(todayDate) }
+                        refreshHandler.post {
+                            if (!isFinishing && !isDestroyed) {
+                                savedPastDates = pastDates
+                            }
+                        }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    // Shutting down
+                }
+            }
         } else if (!isRefreshingUsage && !bgExecutor.isShutdown) {
             isRefreshingUsage = true
             val appCtx = applicationContext
             try {
                 bgExecutor.execute {
-                    val fresh = try {
-                        getTodayUsageData(appCtx)
+                    val result = try {
+                        if (lastBackfilledDate != todayDate) {
+                            lastBackfilledDate = todayDate
+                            loadDayHistory(appCtx, todayDate.minusDays(1))
+                        }
+                        val fresh = getTodayUsageData(appCtx)
+                        if (fresh.totalMinutes > 0L || fresh.intervals.isNotEmpty() || todayReminders > 0) {
+                            DailyHistoryStore.saveDay(
+                                appCtx,
+                                DailyRecord(todayDate, fresh.totalMinutes, todayReminders, fresh.intervals)
+                            )
+                        }
+                        val pastDates = DailyHistoryStore.getAvailableDates(appCtx)
+                            .filter { it.isBefore(todayDate) }
+                        fresh to pastDates
                     } finally {
                         isRefreshingUsage = false
                     }
                     refreshHandler.post {
-                        if (!isFinishing && !isDestroyed && isUsageAllowed) {
-                            usageData = fresh
+                        if (!isFinishing && !isDestroyed) {
+                            savedPastDates = result.second
+                            if (isUsageAllowed) {
+                                usageData = result.first
+                            }
                         }
                     }
                 }

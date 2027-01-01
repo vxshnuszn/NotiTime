@@ -13,7 +13,6 @@ import android.os.Process
 import androidx.core.content.ContextCompat
 import java.time.LocalDate
 import java.time.ZoneId
-import kotlin.math.roundToInt
 
 object NotiTimePrefs {
     const val NAME = "notitime_prefs"
@@ -71,18 +70,26 @@ fun hasNotificationPermission(appContext: Context): Boolean {
             ) == PackageManager.PERMISSION_GRANTED
 }
 
-fun getTodayUsageData(appContext: Context): TodayUsageData {
+fun getUsageDataForDate(appContext: Context, date: LocalDate): TodayUsageData {
     val usageReader = appContext.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
     val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
     val keyguardManager = appContext.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
 
     val zone = ZoneId.systemDefault()
-    val midnightMillis = LocalDate.now().atStartOfDay(zone).toInstant().toEpochMilli()
+    val today = LocalDate.now(zone)
+    if (date.isAfter(today)) return TodayUsageData(0L, emptyList(), false)
+    val isToday = date == today
+
+    val dayStartMillis = date.atStartOfDay(zone).toInstant().toEpochMilli()
+    val dayEndMillis = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
     val rightNow = System.currentTimeMillis()
-    val lookbackStart = midnightMillis - 24L * 60L * 60_000L
+    val effectiveEndMillis = if (isToday) rightNow else minOf(dayEndMillis, rightNow)
+    if (effectiveEndMillis <= dayStartMillis) return TodayUsageData(0L, emptyList(), false)
+
+    val lookbackStart = dayStartMillis - 24L * 60L * 60_000L
 
     val eventLog = try {
-        usageReader.queryEvents(lookbackStart, rightNow)
+        usageReader.queryEvents(lookbackStart, effectiveEndMillis)
     } catch (_: SecurityException) {
         return TodayUsageData(0L, emptyList(), false)
     } ?: return TodayUsageData(0L, emptyList(), false)
@@ -97,13 +104,13 @@ fun getTodayUsageData(appContext: Context): TodayUsageData {
 
     fun recordSession(endMillis: Long): Boolean {
         val rawStart = sessionStart ?: return false
-        val start = maxOf(rawStart, midnightMillis)
-        val end = minOf(endMillis, rightNow)
+        val start = maxOf(rawStart, dayStartMillis)
+        val end = minOf(endMillis, effectiveEndMillis)
         val duration = (end - start).coerceAtLeast(0L)
         if (duration < 2_000L) return false
 
-        val startMin = ((start - midnightMillis) / 60_000f).coerceIn(0f, 1440f)
-        val endMin = ((end - midnightMillis) / 60_000f).coerceIn(0f, 1440f)
+        val startMin = ((start - dayStartMillis) / 60_000f).coerceIn(0f, 1440f)
+        val endMin = ((end - dayStartMillis) / 60_000f).coerceIn(0f, 1440f)
         if (endMin <= startMin) return false
 
         totalMillis += duration
@@ -123,7 +130,7 @@ fun getTodayUsageData(appContext: Context): TodayUsageData {
 
     while (eventLog.hasNextEvent()) {
         eventLog.getNextEvent(event)
-        val ts = minOf(event.timeStamp, rightNow)
+        val ts = minOf(event.timeStamp, effectiveEndMillis)
         val pkg = event.packageName.orEmpty()
         val isLockscreenSurface = pkg.isEmpty() ||
                 pkg == "com.android.systemui" ||
@@ -170,10 +177,46 @@ fun getTodayUsageData(appContext: Context): TodayUsageData {
         }
     }
 
-    val isCurrentlyActive = powerManager.isInteractive && !keyguardManager.isKeyguardLocked
-    val hasActiveSession = isCurrentlyActive && sessionStart != null && recordSession(rightNow)
+    val hasActiveSession = if (isToday) {
+        val isCurrentlyActive = powerManager.isInteractive && !keyguardManager.isKeyguardLocked
+        isCurrentlyActive && sessionStart != null && recordSession(rightNow)
+    } else {
+        if (sessionStart != null) {
+            recordSession(effectiveEndMillis)
+        }
+        false
+    }
 
     return TodayUsageData(totalMillis / 60_000L, intervals, hasActiveSession)
+}
+
+fun getTodayUsageData(appContext: Context): TodayUsageData =
+    getUsageDataForDate(appContext, LocalDate.now())
+
+fun loadDayHistory(appContext: Context, date: LocalDate): DailyRecord? {
+    val saved = DailyHistoryStore.loadDay(appContext, date)
+    if (!hasUsageAccess(appContext)) return saved
+
+    val queried = getUsageDataForDate(appContext, date)
+    if (saved == null && queried.intervals.isEmpty() && queried.totalMinutes == 0L) {
+        return null
+    }
+
+    val mergedTotal = maxOf(saved?.totalMinutes ?: 0L, queried.totalMinutes)
+    val savedReminders = saved?.reminderCount ?: 0
+    val useQueriedIntervals = saved == null ||
+            (queried.totalMinutes > saved.totalMinutes && queried.intervals.isNotEmpty())
+
+    val candidate = DailyRecord(
+        date = date,
+        totalMinutes = mergedTotal,
+        reminderCount = savedReminders,
+        intervals = if (useQueriedIntervals) queried.intervals else saved.intervals
+    )
+    if (candidate.totalMinutes > 0L || candidate.intervals.isNotEmpty()) {
+        DailyHistoryStore.saveDay(appContext, candidate)
+    }
+    return DailyHistoryStore.loadDay(appContext, date) ?: candidate
 }
 
 fun getTodayScreenTimeMinutes(appContext: Context): Long =

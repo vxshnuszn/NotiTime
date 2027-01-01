@@ -1,15 +1,15 @@
 package com.example.notitime
 
-import androidx.compose.animation.AnimatedContent
+import android.os.Build
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,10 +23,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -34,12 +35,19 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDefaults
+import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,17 +65,21 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
 
-private enum class MenuSheetPage {
-    MENU,
-    HISTORY,
-    STYLES,
-    GRADIENTS
-}
+private val PastDayRowFormatter = DateTimeFormatter.ofPattern("EEE, d MMM yyyy")
+private val PastDayTitleFormatter = DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy")
+private val PastDayShortFormatter = DateTimeFormatter.ofPattern("d MMM")
 
 @Composable
 internal fun StatPill(
@@ -108,6 +120,80 @@ internal fun StatPill(
                 style = TextStyle(fontFeatureSettings = "tnum")
             )
         }
+    }
+}
+
+@Composable
+internal fun ElapsedDayRow(
+    totalMinutes: Long,
+    elapsedMinutes: Float,
+    colors: AnimatedThemeColors,
+    modifier: Modifier = Modifier
+) {
+    val safeTotal = totalMinutes.coerceAtLeast(0L)
+    val elapsedMin = elapsedMinutes.toLong().coerceIn(0L, 1440L)
+    val soFarPct = if (elapsedMin <= 0L) {
+        0
+    } else {
+        ((safeTotal.toFloat() / elapsedMin.toFloat()) * 100f)
+            .roundToInt()
+            .coerceIn(0, 100)
+    }
+    val title = if (elapsedMin < 1L) {
+        "Just past 12 AM"
+    } else {
+        "12 AM–${formatMinuteOfDay(elapsedMin.toInt().coerceIn(0, 1439))} (now)"
+    }
+    val subtitle = if (elapsedMin < 1L) {
+        "Screen time resets at midnight"
+    } else {
+        "Time on screen"
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .liquidGlass(BannerShape)
+            .padding(horizontal = 18.dp, vertical = 13.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(colors.accent)
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            Text(
+                text = title,
+                color = TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = TextStyle(fontFeatureSettings = "tnum")
+            )
+            Text(
+                text = subtitle,
+                color = TextMuted.copy(alpha = 0.80f),
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            text = "$soFarPct%",
+            color = colors.accent,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
+            style = TextStyle(fontFeatureSettings = "tnum")
+        )
     }
 }
 
@@ -247,14 +333,13 @@ internal fun GlassPermissionBanner(
             .fillMaxWidth()
             .liquidGlass(BannerShape)
             .padding(horizontal = 18.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(text = title, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
             Text(text = description, color = TextMuted, fontSize = 12.sp)
         }
-        Spacer(modifier = Modifier.width(12.dp))
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
@@ -268,299 +353,767 @@ internal fun GlassPermissionBanner(
                 text = buttonText,
                 color = onButtonColor,
                 fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }
 }
 
 @Composable
-private fun GlassSheetRow(
-    title: String,
-    subtitle: String,
-    trailing: @Composable () -> Unit,
-    onClick: () -> Unit
+internal fun ReminderIntervalCard(
+    isTracking: Boolean,
+    isUsageAllowed: Boolean,
+    isNotifAllowed: Boolean,
+    alertHoursInput: String,
+    alertMinutesInput: String,
+    savedIntervalMinutes: Long,
+    onHoursChange: (String) -> Unit,
+    onMinutesChange: (String) -> Unit,
+    onIntervalDone: () -> Unit,
+    onToggleTracking: (Boolean) -> Unit,
+    colors: AnimatedThemeColors,
+    modifier: Modifier = Modifier
 ) {
-    Row(
-        modifier = Modifier
+    Column(
+        modifier = modifier
             .fillMaxWidth()
-            .clip(SheetRowShape)
-            .background(GlassFillBrush)
-            .border(0.85.dp, GlassBorderBrush, SheetRowShape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 15.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+            .liquidGlass(DockShape)
+            .padding(horizontal = 18.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Column {
-            Text(text = title, color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-            Text(text = subtitle, color = TextMuted, fontSize = 12.sp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "REMINDER INTERVAL",
+                    color = TextMuted,
+                    fontSize = 10.sp,
+                    letterSpacing = 1.6.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = when {
+                        isTracking && isUsageAllowed && isNotifAllowed ->
+                            "Auto-applies · every ${formatDurationApp(savedIntervalMinutes)}"
+                        isTracking ->
+                            "Paused · grant permissions above"
+                        else ->
+                            "Turn on for live bar & alerts"
+                    },
+                    color = TextMuted.copy(alpha = 0.78f),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            GlassToggleSwitch(
+                checked = isTracking,
+                accentColor = colors.accent,
+                onCheckedChange = onToggleTracking
+            )
         }
-        trailing()
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            GlassPillInput(
+                value = alertHoursInput,
+                unit = "hr",
+                maxDigits = 2,
+                onValueChange = onHoursChange,
+                onDone = onIntervalDone,
+                accentColor = colors.secondary,
+                modifier = Modifier.weight(1f)
+            )
+            GlassPillInput(
+                value = alertMinutesInput,
+                unit = "min",
+                maxDigits = 3,
+                onValueChange = onMinutesChange,
+                onDone = onIntervalDone,
+                accentColor = colors.secondary,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+internal fun SettingsTabContent(
+    selectedFaceIndex: Int,
+    onSelectFace: (Int) -> Unit,
+    selectedPresetIndex: Int,
+    onSelectTheme: (Int) -> Unit,
+    savedPastDates: List<LocalDate>,
+    onSelectPastDate: (LocalDate) -> Unit,
+    colors: AnimatedThemeColors,
+    isUsageAllowed: Boolean,
+    isNotifAllowed: Boolean,
+    isBatteryUnrestricted: Boolean,
+    onRequestUsageAccess: () -> Unit,
+    onRequestNotifPermission: () -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val safeFaceIndex = selectedFaceIndex.coerceIn(0, DialStyleOptions.lastIndex)
+    val safePresetIndex = selectedPresetIndex.coerceIn(0, MeshPresets.lastIndex)
+    val activeFace = DialStyleOptions[safeFaceIndex]
+    val activePreset = MeshPresets[safePresetIndex]
+
+    var showStyles by remember { mutableStateOf(false) }
+    var showThemes by remember { mutableStateOf(false) }
+    var showPastHistory by remember { mutableStateOf(false) }
+    var showDatePicker by remember { mutableStateOf(false) }
+
+    val today = LocalDate.now()
+    val yesterday = today.minusDays(1)
+    val recentSavedDates = remember(savedPastDates, yesterday) {
+        savedPastDates.filter { it.isBefore(yesterday) }.take(4)
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlass(DockShape)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            GlassSettingRow(
+                title = "Display Style",
+                subtitle = "${activeFace.name} · ${activeFace.subtitle}",
+                trailing = {
+                    Text(
+                        text = if (showStyles) "Hide" else "Change",
+                        color = colors.secondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                },
+                onClick = {
+                    showStyles = !showStyles
+                    if (showStyles) {
+                        showThemes = false
+                        showPastHistory = false
+                    }
+                }
+            )
+
+            AnimatedVisibility(
+                visible = showStyles,
+                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+            ) {
+                Column(
+                    modifier = Modifier.padding(top = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(Color(0x22FFFFFF))
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    DialStyleOptions.forEachIndexed { index, option ->
+                        GlassOptionRow(
+                            title = option.name,
+                            subtitle = option.subtitle,
+                            isSelected = index == safeFaceIndex,
+                            selectedBorderBrush = Brush.horizontalGradient(
+                                listOf(colors.buttonStart, colors.secondary)
+                            ),
+                            activeLabelColor = colors.secondary,
+                            onClick = { onSelectFace(index) }
+                        )
+                    }
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlass(DockShape)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            GlassSettingRow(
+                title = "Color Theme",
+                subtitle = "${activePreset.name} · ${activePreset.pairLabel}",
+                trailing = {
+                    GradientSwatchPill(
+                        colors = listOf(
+                            activePreset.bgTopLeft,
+                            activePreset.orbTopRight,
+                            activePreset.bgMid,
+                            activePreset.bgBottomRight
+                        )
+                    )
+                },
+                onClick = {
+                    showThemes = !showThemes
+                    if (showThemes) {
+                        showStyles = false
+                        showPastHistory = false
+                    }
+                }
+            )
+
+            AnimatedVisibility(
+                visible = showThemes,
+                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+            ) {
+                Column(
+                    modifier = Modifier.padding(top = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(Color(0x22FFFFFF))
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    MeshPresets.forEachIndexed { index, theme ->
+                        GlassOptionRow(
+                            title = theme.name,
+                            subtitle = theme.pairLabel,
+                            isSelected = index == safePresetIndex,
+                            selectedBorderBrush = Brush.horizontalGradient(
+                                listOf(theme.buttonStart, theme.secondary)
+                            ),
+                            activeLabelColor = theme.secondary,
+                            leading = {
+                                GradientSwatchPill(
+                                    colors = listOf(
+                                        theme.bgTopLeft,
+                                        theme.orbTopRight,
+                                        theme.bgMid,
+                                        theme.bgBottomRight
+                                    )
+                                )
+                            },
+                            onClick = { onSelectTheme(index) }
+                        )
+                    }
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlass(DockShape)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            GlassSettingRow(
+                title = "Past History",
+                subtitle = if (savedPastDates.isEmpty()) {
+                    "View any past day's sessions & stats"
+                } else {
+                    "${savedPastDates.size} saved ${if (savedPastDates.size == 1) "day" else "days"} · Pick a date"
+                },
+                trailing = {
+                    Text(
+                        text = if (showPastHistory) "Hide" else "Browse",
+                        color = colors.secondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                },
+                onClick = {
+                    showPastHistory = !showPastHistory
+                    if (showPastHistory) {
+                        showStyles = false
+                        showThemes = false
+                    }
+                }
+            )
+
+            AnimatedVisibility(
+                visible = showPastHistory,
+                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+            ) {
+                Column(
+                    modifier = Modifier.padding(top = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(Color(0x22FFFFFF))
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+
+                    GlassOptionRow(
+                        title = "Yesterday",
+                        subtitle = yesterday.format(PastDayRowFormatter),
+                        isSelected = false,
+                        selectedBorderBrush = Brush.horizontalGradient(
+                            listOf(colors.buttonStart, colors.secondary)
+                        ),
+                        activeLabelColor = colors.secondary,
+                        onClick = {
+                            showPastHistory = false
+                            onSelectPastDate(yesterday)
+                        }
+                    )
+
+                    recentSavedDates.forEach { savedDate ->
+                        GlassOptionRow(
+                            title = savedDate.format(PastDayRowFormatter),
+                            subtitle = "Saved on device",
+                            isSelected = false,
+                            selectedBorderBrush = Brush.horizontalGradient(
+                                listOf(colors.buttonStart, colors.secondary)
+                            ),
+                            activeLabelColor = colors.secondary,
+                            onClick = {
+                                showPastHistory = false
+                                onSelectPastDate(savedDate)
+                            }
+                        )
+                    }
+
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                            .clip(CircleShape)
+                            .background(Brush.horizontalGradient(listOf(colors.buttonStart, colors.buttonEnd)))
+                            .border(0.9.dp, ButtonSpecularBrush, CircleShape)
+                            .clickable { showDatePicker = true }
+                            .padding(horizontal = 18.dp, vertical = 11.dp)
+                    ) {
+                        Text(
+                            text = "Choose date from calendar",
+                            color = colors.onButton,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlass(DockShape)
+                .padding(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "PERMISSIONS",
+                color = TextMuted,
+                fontSize = 10.sp,
+                letterSpacing = 1.6.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            PermissionStatusRow(
+                title = "Usage Access",
+                subtitle = if (isUsageAllowed) "Enabled for today's sessions" else "Required to track screen time",
+                isGranted = isUsageAllowed,
+                grantedLabel = "Active",
+                actionLabel = "Grant",
+                colors = colors,
+                onClick = onRequestUsageAccess
+            )
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                PermissionStatusRow(
+                    title = "Notifications",
+                    subtitle = if (isNotifAllowed) "Persistent bar & alerts enabled" else "Required for reminders",
+                    isGranted = isNotifAllowed,
+                    grantedLabel = "Active",
+                    actionLabel = "Allow",
+                    colors = colors,
+                    onClick = onRequestNotifPermission
+                )
+            }
+
+            PermissionStatusRow(
+                title = "Background Battery",
+                subtitle = if (isBatteryUnrestricted) "Unrestricted background run" else "Restricting may stop tracking",
+                isGranted = isBatteryUnrestricted,
+                grantedLabel = "Unrestricted",
+                actionLabel = "Allow",
+                colors = colors,
+                onClick = onRequestBatteryUnrestricted
+            )
+        }
+    }
+
+    if (showDatePicker) {
+        PastDatePickerDialog(
+            colors = colors,
+            onDismiss = { showDatePicker = false },
+            onDatePicked = { picked ->
+                showDatePicker = false
+                showPastHistory = false
+                onSelectPastDate(picked)
+            }
+        )
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun NotiTimeMenuSheet(
-    sessions: List<UsageInterval>,
-    selectedPresetIndex: Int,
+private fun PastDatePickerDialog(
     colors: AnimatedThemeColors,
-    onSelectTheme: (Int) -> Unit,
     onDismiss: () -> Unit,
-    selectedFaceIndex: Int = 0,
-    onSelectFace: (Int) -> Unit = {}
+    onDatePicked: (LocalDate) -> Unit
 ) {
-    val activePreset = MeshPresets[selectedPresetIndex]
-    val activeFace = DialStyleOptions[selectedFaceIndex.coerceIn(0, DialStyleOptions.lastIndex)]
-    var sheetPage by remember { mutableStateOf(MenuSheetPage.MENU) }
+    val today = remember { LocalDate.now() }
+    val yesterdayUtcMillis = remember(today) {
+        today.minusDays(1)
+            .atStartOfDay(ZoneOffset.UTC)
+            .toInstant()
+            .toEpochMilli()
+    }
+    val pastDatesOnly = remember(today) {
+        object : SelectableDates {
+            override fun isSelectableDate(utcTimeMillis: Long): Boolean {
+                val candidate = Instant.ofEpochMilli(utcTimeMillis)
+                    .atZone(ZoneOffset.UTC)
+                    .toLocalDate()
+                return candidate.isBefore(today)
+            }
 
-    ModalBottomSheet(
+            override fun isSelectableYear(year: Int): Boolean = year <= today.year
+        }
+    }
+    val datePickerState = rememberDatePickerState(
+        initialSelectedDateMillis = yesterdayUtcMillis,
+        initialDisplayedMonthMillis = yesterdayUtcMillis,
+        yearRange = (today.year - 5)..today.year,
+        selectableDates = pastDatesOnly
+    )
+    val pickerBg = Color(0xFF0E1726)
+    val pickerColors = DatePickerDefaults.colors(
+        containerColor = pickerBg,
+        titleContentColor = TextMuted,
+        headlineContentColor = TextPrimary,
+        weekdayContentColor = TextMuted,
+        subheadContentColor = TextPrimary,
+        navigationContentColor = TextPrimary,
+        yearContentColor = TextPrimary,
+        disabledYearContentColor = TextMuted.copy(alpha = 0.35f),
+        currentYearContentColor = colors.secondary,
+        selectedYearContentColor = colors.onButton,
+        selectedYearContainerColor = colors.accent,
+        dayContentColor = TextPrimary,
+        disabledDayContentColor = TextMuted.copy(alpha = 0.32f),
+        selectedDayContentColor = colors.onButton,
+        selectedDayContainerColor = colors.accent,
+        todayContentColor = colors.secondary,
+        todayDateBorderColor = colors.secondary,
+        dividerColor = Color(0x22FFFFFF)
+    )
+
+    DatePickerDialog(
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        shape = SheetShape,
-        containerColor = colors.sheet,
-        contentColor = TextPrimary
+        colors = DatePickerDefaults.colors(containerColor = pickerBg),
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val millis = datePickerState.selectedDateMillis ?: return@TextButton
+                    val picked = Instant.ofEpochMilli(millis)
+                        .atZone(ZoneOffset.UTC)
+                        .toLocalDate()
+                    if (picked.isBefore(today)) {
+                        onDatePicked(picked)
+                    }
+                }
+            ) {
+                Text(
+                    text = "View",
+                    color = colors.secondary,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = "Cancel",
+                    color = TextMuted
+                )
+            }
+        }
     ) {
-        AnimatedContent(
-            targetState = sheetPage,
-            transitionSpec = {
-                val forward = targetState != MenuSheetPage.MENU
-                (fadeIn(tween(200)) + slideInHorizontally(tween(220)) { w ->
-                    if (forward) w / 4 else -w / 4
-                }) togetherWith (fadeOut(tween(160)) + slideOutHorizontally(tween(180)) { w ->
-                    if (forward) -w / 4 else w / 4
-                })
-            },
-            label = "sheetTransition"
-        ) { page ->
+        CompositionLocalProvider(LocalContentColor provides TextPrimary) {
+            DatePicker(
+                state = datePickerState,
+                colors = pickerColors
+            )
+        }
+    }
+}
+
+@Composable
+internal fun PastDayHistoryDialog(
+    date: LocalDate,
+    record: DailyRecord?,
+    isLoading: Boolean,
+    hasUsageAccess: Boolean,
+    colors: AnimatedThemeColors,
+    onDismiss: () -> Unit
+) {
+    var selectedSection by remember(date) { mutableIntStateOf(0) } // 0 = Sessions, 1 = Insights
+    val fullDateTitle = remember(date) { date.format(PastDayTitleFormatter) }
+    val shortDateLabel = remember(date) { date.format(PastDayShortFormatter) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        MeshBackground(colors = colors) {
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 6.dp)
-                    .padding(bottom = 30.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                when (page) {
-                    MenuSheetPage.MENU -> {
-                        Text("Menu", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-
-                        GlassSheetRow(
-                            title = "History",
-                            subtitle = "${sessions.size} sessions today",
-                            trailing = {
-                                Text(
-                                    text = "View",
-                                    color = colors.secondary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            },
-                            onClick = { sheetPage = MenuSheetPage.HISTORY }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "PAST DAY",
+                            color = TextMuted,
+                            fontSize = 11.sp,
+                            letterSpacing = 1.4.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
-
-                        GlassSheetRow(
-                            title = "Display Style",
-                            subtitle = "${activeFace.name} · ${activeFace.subtitle}",
-                            trailing = {
-                                Text(
-                                    text = "Change",
-                                    color = colors.secondary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            },
-                            onClick = { sheetPage = MenuSheetPage.STYLES }
-                        )
-
-                        GlassSheetRow(
-                            title = "Color Theme",
-                            subtitle = "${activePreset.name} · ${activePreset.pairLabel}",
-                            trailing = {
-                                GradientSwatchPill(
-                                    colors = listOf(
-                                        activePreset.bgTopLeft,
-                                        activePreset.orbTopRight,
-                                        activePreset.bgMid,
-                                        activePreset.bgBottomRight
-                                    )
-                                )
-                            },
-                            onClick = { sheetPage = MenuSheetPage.GRADIENTS }
+                        Text(
+                            text = fullDateTitle,
+                            color = TextPrimary,
+                            fontSize = 23.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = (-0.4).sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
 
-                    MenuSheetPage.HISTORY -> {
-                        SheetSubpageHeader(
-                            title = "History",
-                            backColor = colors.secondary,
-                            onBack = { sheetPage = MenuSheetPage.MENU }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(GlassRecessedBrush)
+                            .border(0.85.dp, GlassBorderBrush, CircleShape)
+                            .clickable(onClick = onDismiss)
+                            .padding(horizontal = 14.dp, vertical = 9.dp)
+                    ) {
+                        Text(
+                            text = "Back to Today",
+                            color = colors.secondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                when {
+                    isLoading -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .liquidGlass(DockShape)
+                                .padding(horizontal = 20.dp, vertical = 36.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Loading history…",
+                                color = TextMuted,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+
+                    record == null || (record.totalMinutes == 0L && record.intervals.isEmpty()) -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .liquidGlass(DockShape)
+                                .padding(horizontal = 22.dp, vertical = 32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "No data available for $shortDateLabel",
+                                color = TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                text = if (hasUsageAccess) {
+                                    "Android only retains raw events for a few days. Days tracked by NotiTime are saved permanently."
+                                } else {
+                                    "Grant Usage Access to look up recent days that haven't been saved locally yet."
+                                },
+                                color = TextMuted,
+                                fontSize = 12.5.sp,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+
+                    else -> {
+                        val mergedSessions = remember(record.intervals) {
+                            mergeCloseIntervals(record.intervals)
+                        }
+                        val insights = remember(record.intervals) {
+                            computePickupInsights(record.intervals)
+                        }
+                        val longestSessionMin = remember(mergedSessions, record.totalMinutes) {
+                            val maxFromSessions = mergedSessions.maxOfOrNull {
+                                (it.endMinuteOfDay - it.startMinuteOfDay).toInt().coerceAtLeast(0)
+                            } ?: 0
+                            maxFromSessions.coerceIn(0, record.totalMinutes.toInt().coerceAtLeast(0))
+                        }
+                        val averageSessionMin = remember(mergedSessions) {
+                            val realSessions = mergedSessions.filter {
+                                (it.endMinuteOfDay - it.startMinuteOfDay) >= 1f
+                            }
+                            if (realSessions.isEmpty()) 0L
+                            else realSessions
+                                .map { (it.endMinuteOfDay - it.startMinuteOfDay) }
+                                .average()
+                                .roundToInt()
+                                .toLong()
+                        }
+
+                        Text(
+                            text = "${mergedSessions.size} ${if (mergedSessions.size == 1) "session" else "sessions"} recorded",
+                            color = TextMuted,
+                            fontSize = 13.sp
                         )
 
-                        if (sessions.isEmpty()) {
-                            Text(
-                                text = "No usage recorded yet today.",
-                                color = TextMuted,
-                                fontSize = 14.sp,
-                                modifier = Modifier.padding(vertical = 12.dp)
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
+                                StatPill(
+                                    label = "Total Time",
+                                    value = formatDurationApp(record.totalMinutes),
+                                    dotColor = colors.secondary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                StatPill(
+                                    label = "Longest",
+                                    value = formatDurationApp(longestSessionMin.toLong()),
+                                    dotColor = colors.accent,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
+                                StatPill(
+                                    label = "Avg Session",
+                                    value = formatDurationApp(averageSessionMin),
+                                    dotColor = Color(0xE6FFFFFF),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                StatPill(
+                                    label = "Reminders",
+                                    value = "${record.reminderCount} ${if (record.reminderCount == 1) "time" else "times"}",
+                                    dotColor = colors.secondary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .liquidGlass(CircleShape)
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            listOf("Sessions", "Insights").forEachIndexed { idx, label ->
+                                val isSelected = selectedSection == idx
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isSelected) colors.accent.copy(alpha = 0.24f) else Color.Transparent
+                                        )
+                                        .border(
+                                            width = 0.8.dp,
+                                            color = if (isSelected) colors.accent.copy(alpha = 0.50f) else Color.Transparent,
+                                            shape = CircleShape
+                                        )
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) { selectedSection = idx }
+                                        .padding(vertical = 9.dp)
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (isSelected) TextPrimary else TextMuted,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+
+                        if (selectedSection == 0) {
+                            HistoryTabContent(
+                                intervals = record.intervals,
+                                accentColor = colors.accent,
+                                emptyMessage = "No sessions recorded for this day.",
+                                modifier = Modifier.weight(1f, fill = false)
                             )
                         } else {
                             Column(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 360.dp)
-                                    .verticalScroll(rememberScrollState()),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    .weight(1f)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(bottom = 12.dp)
                             ) {
-                                sessions.asReversed().forEach { session ->
-                                    val startMin = session.startMinuteOfDay.roundToInt().coerceIn(0, 1439)
-                                    val endMin = session.endMinuteOfDay.roundToInt().coerceIn(startMin, 1439)
-                                    val durationMin = endMin - startMin
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(SheetRowShape)
-                                            .background(GlassFillBrush)
-                                            .border(0.85.dp, GlassBorderBrush, SheetRowShape)
-                                            .padding(horizontal = 18.dp, vertical = 13.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(7.dp)
-                                                    .clip(CircleShape)
-                                                    .background(colors.secondary)
-                                            )
-                                            Text(
-                                                text = "${formatMinuteOfDay(startMin)} – ${formatMinuteOfDay(endMin)}",
-                                                color = TextPrimary,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        }
-                                        Text(
-                                            text = if (durationMin <= 0) "<1 min" else formatDurationApp(durationMin.toLong()),
-                                            color = TextMuted,
-                                            fontSize = 12.sp
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    MenuSheetPage.STYLES -> {
-                        SheetSubpageHeader(
-                            title = "Display Style",
-                            backColor = colors.secondary,
-                            onBack = { sheetPage = MenuSheetPage.MENU }
-                        )
-
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            DialStyleOptions.forEachIndexed { index, option ->
-                                val isSelected = index == selectedFaceIndex
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(SheetRowShape)
-                                        .background(if (isSelected) GlassRecessedBrush else GlassFillBrush)
-                                        .border(
-                                            width = if (isSelected) 1.dp else 0.85.dp,
-                                            brush = if (isSelected) {
-                                                Brush.horizontalGradient(listOf(colors.buttonStart, colors.secondary))
-                                            } else {
-                                                GlassBorderBrush
-                                            },
-                                            shape = SheetRowShape
-                                        )
-                                        .clickable { onSelectFace(index) }
-                                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column {
-                                        Text(option.name, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                                        Text(option.subtitle, color = TextMuted, fontSize = 11.5.sp)
-                                    }
-                                    if (isSelected) {
-                                        Text(
-                                            text = "Active",
-                                            color = colors.secondary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    MenuSheetPage.GRADIENTS -> {
-                        SheetSubpageHeader(
-                            title = "Color Theme",
-                            backColor = colors.secondary,
-                            onBack = { sheetPage = MenuSheetPage.MENU }
-                        )
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 420.dp)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            MeshPresets.forEachIndexed { index, theme ->
-                                val isSelected = index == selectedPresetIndex
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(SheetRowShape)
-                                        .background(if (isSelected) GlassRecessedBrush else GlassFillBrush)
-                                        .border(
-                                            width = if (isSelected) 1.dp else 0.85.dp,
-                                            brush = if (isSelected) {
-                                                Brush.horizontalGradient(listOf(theme.buttonStart, theme.secondary))
-                                            } else {
-                                                GlassBorderBrush
-                                            },
-                                            shape = SheetRowShape
-                                        )
-                                        .clickable { onSelectTheme(index) }
-                                        .padding(horizontal = 16.dp, vertical = 13.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                    ) {
-                                        GradientSwatchPill(
-                                            colors = listOf(
-                                                theme.bgTopLeft,
-                                                theme.orbTopRight,
-                                                theme.bgMid,
-                                                theme.bgBottomRight
-                                            )
-                                        )
-                                        Column {
-                                            Text(theme.name, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                                            Text(theme.pairLabel, color = TextMuted, fontSize = 11.5.sp)
-                                        }
-                                    }
-                                    if (isSelected) {
-                                        Text(
-                                            text = "Active",
-                                            color = theme.secondary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
+                                InsightsTabContent(
+                                    insights = insights,
+                                    accentColor = colors.accent,
+                                    secondaryColor = colors.secondary,
+                                    dayLabel = shortDateLabel
+                                )
                             }
                         }
                     }
@@ -571,26 +1124,169 @@ internal fun NotiTimeMenuSheet(
 }
 
 @Composable
-private fun SheetSubpageHeader(
+private fun GlassSettingRow(
     title: String,
-    backColor: Color,
-    onBack: () -> Unit
+    subtitle: String,
+    trailing: @Composable () -> Unit,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(SheetRowShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                color = TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                color = TextMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        trailing()
+    }
+}
+
+@Composable
+private fun GlassOptionRow(
+    title: String,
+    subtitle: String,
+    isSelected: Boolean,
+    selectedBorderBrush: Brush,
+    activeLabelColor: Color,
+    leading: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(SheetRowShape)
+            .background(if (isSelected) GlassRecessedBrush else GlassFillBrush)
+            .border(
+                width = if (isSelected) 1.dp else 0.75.dp,
+                brush = if (isSelected) selectedBorderBrush else GlassBorderBrush,
+                shape = SheetRowShape
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (leading != null) {
+                leading()
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    color = TextMuted,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        if (isSelected) {
+            Text(
+                text = "Active",
+                color = activeLabelColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    }
+}
+
+@Composable
+private fun PermissionStatusRow(
+    title: String,
+    subtitle: String,
+    isGranted: Boolean,
+    grantedLabel: String,
+    actionLabel: String,
+    colors: AnimatedThemeColors,
+    onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(text = title, color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        Text(
-            text = "Back",
-            color = backColor,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier
-                .clip(CircleShape)
-                .clickable(onClick = onBack)
-                .padding(horizontal = 8.dp, vertical = 4.dp)
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = TextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                color = TextMuted.copy(alpha = 0.78f),
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (isGranted) {
+            Text(
+                text = grantedLabel,
+                color = colors.secondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
+            )
+        } else {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Brush.horizontalGradient(listOf(colors.buttonStart, colors.buttonEnd)))
+                    .border(0.9.dp, ButtonSpecularBrush, CircleShape)
+                    .clickable(onClick = onClick)
+                    .padding(horizontal = 16.dp, vertical = 7.dp)
+            ) {
+                Text(
+                    text = actionLabel,
+                    color = colors.onButton,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
     }
 }
