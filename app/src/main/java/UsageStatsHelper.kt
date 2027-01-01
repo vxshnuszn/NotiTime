@@ -17,19 +17,33 @@ import java.time.ZoneId
 object NotiTimePrefs {
     const val NAME = "notitime_prefs"
     const val KEY_INTERVAL_MINUTES = "interval_minutes"
+    const val KEY_DAILY_TARGET_MINUTES = "daily_target_minutes"
     const val KEY_IS_TRACKING = "is_tracking"
+    const val KEY_IS_TARGET_ENABLED = "is_target_enabled"
+    const val KEY_ONBOARDING_DONE = "onboarding_done"
     const val KEY_ACCENT_INDEX = "accent_index"
     const val KEY_REMINDER_DATE = "reminder_date"
     const val KEY_REMINDER_COUNT = "reminder_count"
     const val KEY_LAST_USED_DATE = "last_used_date"
     const val KEY_LAST_USED_MINUTES = "last_used_minutes"
+    const val KEY_MILESTONE_CHECK_DATE = "milestone_check_date"
+    const val KEY_LAST_STREAK_MILESTONE = "last_streak_milestone"
+    const val KEY_LAST_NO_LONG_MILESTONE = "last_no_long_milestone"
+    const val KEY_LAST_PICKUP_DROP_DATE = "last_pickup_drop_date"
 
     const val DEFAULT_INTERVAL_MINUTES = 60L
     const val MIN_INTERVAL_MINUTES = 1L
     const val MAX_INTERVAL_MINUTES = 99L * 60L + 59L
 
+    const val DEFAULT_DAILY_TARGET_MINUTES = 180L
+    const val MIN_DAILY_TARGET_MINUTES = 1L
+    const val MAX_DAILY_TARGET_MINUTES = 24L * 60L
+
     fun clampInterval(minutes: Long): Long =
         minutes.coerceIn(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES)
+
+    fun clampTarget(minutes: Long): Long =
+        minutes.coerceIn(MIN_DAILY_TARGET_MINUTES, MAX_DAILY_TARGET_MINUTES)
 }
 
 data class UsageInterval(
@@ -162,7 +176,6 @@ fun getUsageDataForDate(appContext: Context, date: LocalDate): TodayUsageData {
             }
             UsageEvents.Event.ACTIVITY_RESUMED -> {
                 if (!isLockscreenSurface) {
-                    // Recover if the OS skipped KEYGUARD_HIDDEN or SCREEN_INTERACTIVE
                     isScreenOn = true
                     isLocked = false
                     syncState(ts)
@@ -211,7 +224,9 @@ fun loadDayHistory(appContext: Context, date: LocalDate): DailyRecord? {
         date = date,
         totalMinutes = mergedTotal,
         reminderCount = savedReminders,
-        intervals = if (useQueriedIntervals) queried.intervals else saved.intervals
+        intervals = if (useQueriedIntervals) queried.intervals else saved.intervals,
+        reminderTimes = saved?.reminderTimes.orEmpty(),
+        targetMinutes = saved?.targetMinutes ?: 0L
     )
     if (candidate.totalMinutes > 0L || candidate.intervals.isNotEmpty()) {
         DailyHistoryStore.saveDay(appContext, candidate)

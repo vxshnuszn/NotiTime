@@ -10,7 +10,9 @@ data class DailyRecord(
     val date: LocalDate,
     val totalMinutes: Long,
     val reminderCount: Int,
-    val intervals: List<UsageInterval>
+    val intervals: List<UsageInterval>,
+    val reminderTimes: List<Float> = emptyList(),
+    val targetMinutes: Long = 0L
 )
 
 object DailyHistoryStore {
@@ -35,12 +37,17 @@ object DailyHistoryStore {
             val existingTotal = existing?.totalMinutes ?: 0L
             val existingReminders = existing?.reminderCount ?: 0
             val existingIntervals = existing?.intervals.orEmpty()
+            val existingReminderTimes = existing?.reminderTimes.orEmpty()
+            val existingTarget = existing?.targetMinutes ?: 0L
 
             val incomingTotal = record.totalMinutes.coerceAtLeast(0L)
             val incomingReminders = record.reminderCount.coerceAtLeast(0)
+            val incomingTarget = record.targetMinutes.coerceAtLeast(0L)
 
             val mergedTotal = maxOf(existingTotal, incomingTotal)
             val mergedReminders = maxOf(existingReminders, incomingReminders)
+            val mergedReminderTimes = mergeReminderTimes(existingReminderTimes, record.reminderTimes)
+            val mergedTarget = if (incomingTarget > 0L) incomingTarget else existingTarget
 
             val incomingMaxEnd = record.intervals.maxOfOrNull { it.endMinuteOfDay } ?: 0f
             val existingMaxEnd = existingIntervals.maxOfOrNull { it.endMinuteOfDay } ?: 0f
@@ -65,6 +72,8 @@ object DailyHistoryStore {
             val changed = existing == null ||
                     mergedTotal != existingTotal ||
                     mergedReminders != existingReminders ||
+                    mergedTarget != existingTarget ||
+                    mergedReminderTimes.size != existingReminderTimes.size ||
                     intervalsMeaningfullyChanged
             if (!changed) return
 
@@ -77,11 +86,16 @@ object DailyHistoryStore {
                 )
             }
 
+            val rtArr = JSONArray()
+            mergedReminderTimes.forEach { rtArr.put(it.toDouble()) }
+
             val json = JSONObject()
                 .put("date", record.date.toString())
                 .put("totalMinutes", mergedTotal)
                 .put("reminderCount", mergedReminders)
                 .put("intervals", arr)
+                .put("reminderTimes", rtArr)
+                .put("targetMinutes", mergedTarget)
 
             val tmp = File(dir, "${record.date}.json.tmp")
             tmp.writeText(json.toString())
@@ -100,6 +114,15 @@ object DailyHistoryStore {
             if (file.exists()) readFile(file) else null
         }
 
+    fun loadAllRecords(context: Context): List<DailyRecord> =
+        synchronized(lock) {
+            historyDir(context)
+                .listFiles { f -> f.isFile && f.extension == "json" }
+                ?.mapNotNull { readFile(it) }
+                ?.sortedByDescending { it.date }
+                ?: emptyList()
+        }
+
     fun getAvailableDates(context: Context): List<LocalDate> =
         synchronized(lock) {
             historyDir(context)
@@ -109,12 +132,27 @@ object DailyHistoryStore {
                 ?: emptyList()
         }
 
+    private fun mergeReminderTimes(existing: List<Float>, incoming: List<Float>): List<Float> {
+        if (existing.isEmpty() && incoming.isEmpty()) return emptyList()
+        val combined = (existing + incoming)
+            .map { it.coerceIn(0f, 1440f) }
+            .sorted()
+        val result = mutableListOf<Float>()
+        for (t in combined) {
+            if (result.isEmpty() || (t - result.last()) >= 0.15f) {
+                result.add(t)
+            }
+        }
+        return result
+    }
+
     private fun readFile(file: File): DailyRecord? =
         runCatching {
             val json = JSONObject(file.readText())
             val date = LocalDate.parse(json.getString("date"))
             val totalMinutes = json.optLong("totalMinutes", 0L).coerceAtLeast(0L)
             val reminderCount = json.optInt("reminderCount", 0).coerceAtLeast(0)
+            val targetMinutes = json.optLong("targetMinutes", 0L).coerceAtLeast(0L)
             val arr = json.optJSONArray("intervals") ?: JSONArray()
             val intervals = ArrayList<UsageInterval>(arr.length())
             for (i in 0 until arr.length()) {
@@ -123,7 +161,13 @@ object DailyHistoryStore {
                 val end = obj.optDouble("e", 0.0).toFloat().coerceIn(0f, 1440f)
                 if (end >= start) intervals.add(UsageInterval(start, end))
             }
-            DailyRecord(date, totalMinutes, reminderCount, intervals)
+            val rtArr = json.optJSONArray("reminderTimes") ?: JSONArray()
+            val reminderTimes = ArrayList<Float>(rtArr.length())
+            for (i in 0 until rtArr.length()) {
+                val t = rtArr.optDouble(i, -1.0).toFloat()
+                if (t in 0f..1440f) reminderTimes.add(t)
+            }
+            DailyRecord(date, totalMinutes, reminderCount, intervals, reminderTimes, targetMinutes)
         }.getOrNull()
 
     private fun pruneOldDays(dir: File) {

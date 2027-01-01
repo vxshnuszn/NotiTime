@@ -1,6 +1,7 @@
 package com.example.notitime
 
 import android.app.AlarmManager
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -19,13 +20,14 @@ import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import java.time.LocalDate
+import java.time.LocalTime
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
 class ScreenTimeService : Service() {
 
     private val silentChannelId = "notitime_live_v3"
-    private val alertChannelId = "notitime_alert"
+    private val alertChannelId = "notitime_alert_v2"
     private val liveNotifId = 1
     private val alertNotifId = 2
 
@@ -54,10 +56,6 @@ class ScreenTimeService : Service() {
         updateNotification()
     }
 
-    private val clearAlertTask = Runnable {
-        getSystemService(NotificationManager::class.java)?.cancel(alertNotifId)
-    }
-
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
@@ -76,6 +74,7 @@ class ScreenTimeService : Service() {
         val notifManager = getSystemService(NotificationManager::class.java)
         notifManager?.deleteNotificationChannel("notitime_live")
         notifManager?.deleteNotificationChannel("notitime_live_v2")
+        notifManager?.deleteNotificationChannel("notitime_alert")
         notifManager?.createNotificationChannel(
             NotificationChannel(
                 silentChannelId,
@@ -86,8 +85,18 @@ class ScreenTimeService : Service() {
             }
         )
         notifManager?.createNotificationChannel(
-            NotificationChannel(alertChannelId, "Interval Alerts", NotificationManager.IMPORTANCE_HIGH)
+            NotificationChannel(
+                alertChannelId,
+                "Interval Alerts",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Alerts when screen time crosses your reminder interval"
+                enableVibration(true)
+                enableLights(true)
+                setShowBadge(true)
+            }
         )
+        MilestoneChecker.ensureChannel(applicationContext)
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -193,6 +202,21 @@ class ScreenTimeService : Service() {
         }
     }
 
+    private fun isTargetEnabled(): Boolean =
+        prefs.getBoolean(NotiTimePrefs.KEY_IS_TARGET_ENABLED, false)
+
+    private fun getCurrentTargetMinutes(): Long =
+        if (isTargetEnabled()) {
+            NotiTimePrefs.clampTarget(
+                prefs.getLong(
+                    NotiTimePrefs.KEY_DAILY_TARGET_MINUTES,
+                    NotiTimePrefs.DEFAULT_DAILY_TARGET_MINUTES
+                )
+            )
+        } else {
+            0L
+        }
+
     private fun nextRefreshDelayMs(usedMinutes: Long): Long {
         if (alertIntervalMinutes <= 0L || usedMinutes < 0L) return 60_000L
         val nextMilestone = ((usedMinutes / alertIntervalMinutes) + 1L) * alertIntervalMinutes
@@ -237,12 +261,20 @@ class ScreenTimeService : Service() {
                         }
                         val data = getTodayUsageData(appCtx)
                         val remindersNow = getTodayReminderCount(todayDate.toString())
+                        val currentTarget = getCurrentTargetMinutes()
                         if (data.totalMinutes > 0L || data.intervals.isNotEmpty() || remindersNow > 0) {
                             DailyHistoryStore.saveDay(
                                 appCtx,
-                                DailyRecord(todayDate, data.totalMinutes, remindersNow, data.intervals)
+                                DailyRecord(
+                                    date = todayDate,
+                                    totalMinutes = data.totalMinutes,
+                                    reminderCount = remindersNow,
+                                    intervals = data.intervals,
+                                    targetMinutes = currentTarget
+                                )
                             )
                         }
+                        MilestoneChecker.maybeCheckMorningMilestones(appCtx, todayDate)
                         Triple(todayDate, data, computeCurrentSessionMinutes(data))
                     } else {
                         null
@@ -269,7 +301,9 @@ class ScreenTimeService : Service() {
         date: LocalDate,
         totalMinutes: Long,
         reminderCount: Int,
-        intervals: List<UsageInterval>
+        intervals: List<UsageInterval>,
+        reminderTimes: List<Float> = emptyList(),
+        targetMinutes: Long = getCurrentTargetMinutes()
     ) {
         if (bgExecutor.isShutdown) return
         val appCtx = applicationContext
@@ -277,7 +311,7 @@ class ScreenTimeService : Service() {
             bgExecutor.execute {
                 DailyHistoryStore.saveDay(
                     appCtx,
-                    DailyRecord(date, totalMinutes, reminderCount, intervals)
+                    DailyRecord(date, totalMinutes, reminderCount, intervals, reminderTimes, targetMinutes)
                 )
             }
         } catch (_: RejectedExecutionException) {
@@ -331,7 +365,6 @@ class ScreenTimeService : Service() {
 
         val currentAlertBlock = usedMinutes / alertIntervalMinutes
 
-        // Re-seed strictly on date rollover so stale midnight values never fire a phantom alert
         if (today != lastAlertDate) {
             lastAlertDate = today
             lastAlertBlock = currentAlertBlock
@@ -345,24 +378,43 @@ class ScreenTimeService : Service() {
         if (!hasSeededAlertBlock) {
             val savedAlertDate = prefs.getString(KEY_LAST_ALERT_DATE, null)
             val savedAlertInterval = prefs.getLong(KEY_LAST_ALERT_INTERVAL, -1L)
-            lastAlertBlock = if (savedAlertDate == today && savedAlertInterval == alertIntervalMinutes) {
-                maxOf(currentAlertBlock, prefs.getLong(KEY_LAST_ALERT_BLOCK, 0L))
-            } else {
-                maxOf(usedMinutes, prevUsedMinutes) / alertIntervalMinutes
-            }
             hasSeededAlertBlock = true
-            persistAlertState(today, lastAlertBlock)
-            notifyLiveIfChanged(notifManager, usedMinutes, getTodayReminderCount(today), sessionMinutes)
-            scheduleNextRefresh(usedMinutes)
-            return
+            if (savedAlertDate == today && savedAlertInterval == alertIntervalMinutes) {
+                lastAlertBlock = prefs.getLong(KEY_LAST_ALERT_BLOCK, 0L)
+            } else {
+                lastAlertBlock = maxOf(usedMinutes, prevUsedMinutes) / alertIntervalMinutes
+                persistAlertState(today, lastAlertBlock)
+                notifyLiveIfChanged(notifManager, usedMinutes, getTodayReminderCount(today), sessionMinutes)
+                scheduleNextRefresh(usedMinutes)
+                return
+            }
         }
 
         if (currentAlertBlock > lastAlertBlock && currentAlertBlock > 0L) {
+            val isInteractive = getSystemService(PowerManager::class.java)?.isInteractive == true
+            val isUnlocked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
+            if (!isInteractive || !isUnlocked) {
+                notifyLiveIfChanged(notifManager, usedMinutes, getTodayReminderCount(today), sessionMinutes)
+                scheduleNextRefresh(usedMinutes)
+                return
+            }
+
             lastAlertBlock = currentAlertBlock
             persistAlertState(today, lastAlertBlock)
             val milestoneMinutes = currentAlertBlock * alertIntervalMinutes
             val reminderCount = incrementTodayReminderCount(today)
-            persistDayAsync(todayDate, usedMinutes, reminderCount, data.intervals)
+
+            val now = LocalTime.now()
+            val scoredTimes = listOf(
+                (now.hour * 60f + now.minute + now.second / 60f).coerceIn(0f, 1440f)
+            )
+            persistDayAsync(
+                date = todayDate,
+                totalMinutes = usedMinutes,
+                reminderCount = reminderCount,
+                intervals = data.intervals,
+                reminderTimes = scoredTimes
+            )
 
             notifyLiveIfChanged(notifManager, usedMinutes, reminderCount, sessionMinutes)
             notifManager.notify(
@@ -375,8 +427,6 @@ class ScreenTimeService : Service() {
                     milestoneMinutes = milestoneMinutes
                 )
             )
-            updateTimer.removeCallbacks(clearAlertTask)
-            updateTimer.postDelayed(clearAlertTask, 5_000L)
         } else {
             notifyLiveIfChanged(notifManager, usedMinutes, getTodayReminderCount(today), sessionMinutes)
         }
@@ -499,15 +549,16 @@ class ScreenTimeService : Service() {
             .setSmallIcon(R.drawable.ic_notitime)
             .setContentIntent(openAppPendingIntent())
             .setPriority(if (isAlert) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setOngoing(!isAlert)
             .setAutoCancel(isAlert)
             .setSilent(!isAlert)
             .setOnlyAlertOnce(!isAlert)
             .apply {
                 if (isAlert) {
-                    setTimeoutAfter(5_000L)
+                    setCategory(NotificationCompat.CATEGORY_REMINDER)
+                    setDefaults(NotificationCompat.DEFAULT_ALL)
                 } else {
+                    setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                     setDeleteIntent(repostLiveIntent())
                 }
             }
@@ -548,7 +599,6 @@ class ScreenTimeService : Service() {
         isRunning = false
         updateTimer.removeCallbacksAndMessages(null)
         bgExecutor.shutdownNow()
-        getSystemService(NotificationManager::class.java)?.cancel(alertNotifId)
         try {
             unregisterReceiver(screenReceiver)
         } catch (_: IllegalArgumentException) {

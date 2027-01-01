@@ -67,6 +67,100 @@ data class PickupInsights(
     val durationBuckets: List<DurationBucket>
 )
 
+data class ReminderResponseStats(
+    val evaluatedCount: Int,
+    val respondedCount: Int,
+    val pendingCount: Int,
+    val avgLockSeconds: Int?,
+    val avgBreakMinutes: Float?
+) {
+    val responseRatePct: Int?
+        get() = if (evaluatedCount > 0) {
+            ((respondedCount.toFloat() / evaluatedCount.toFloat()) * 100f).roundToInt()
+        } else {
+            null
+        }
+}
+
+private const val LOCK_WINDOW_MIN = 2f
+private const val MIN_BREAK_MIN = 5f
+
+fun computeReminderResponseStats(
+    reminderTimes: List<Float>,
+    rawIntervals: List<UsageInterval>,
+    nowMinuteOfDay: Float?,
+    hasActiveSession: Boolean
+): ReminderResponseStats {
+    if (reminderTimes.isEmpty() || rawIntervals.isEmpty()) {
+        return ReminderResponseStats(0, 0, 0, null, null)
+    }
+
+    val merged = mergeCloseIntervals(rawIntervals)
+    if (merged.isEmpty()) {
+        return ReminderResponseStats(0, 0, 0, null, null)
+    }
+
+    var evaluated = 0
+    var responded = 0
+    var pending = 0
+    var lockSecSum = 0L
+    var breakMinSum = 0.0
+
+    for (rawFiredAt in reminderTimes) {
+        val firedAt = rawFiredAt.coerceIn(0f, 1440f)
+        val sessionIdx = merged.indexOfLast { iv ->
+            firedAt >= iv.startMinuteOfDay - 1f && firedAt <= iv.endMinuteOfDay + 1f
+        }
+        if (sessionIdx < 0) continue
+
+        val session = merged[sessionIdx]
+        val nowMin = nowMinuteOfDay
+        val isActiveNow = hasActiveSession && nowMin != null && sessionIdx == merged.lastIndex
+        val lockDelayMin = (session.endMinuteOfDay - firedAt).coerceAtLeast(0f)
+
+        if (isActiveNow) {
+            val elapsedSinceAlert = (nowMin - firedAt).coerceAtLeast(0f)
+            if (elapsedSinceAlert <= LOCK_WINDOW_MIN) pending++ else evaluated++
+            continue
+        }
+
+        if (lockDelayMin > LOCK_WINDOW_MIN) {
+            evaluated++
+            continue
+        }
+
+        val nextSession = merged.getOrNull(sessionIdx + 1)
+        if (nextSession != null) {
+            val breakMin = (nextSession.startMinuteOfDay - session.endMinuteOfDay).coerceAtLeast(0f)
+            evaluated++
+            if (breakMin >= MIN_BREAK_MIN) {
+                responded++
+                lockSecSum += (lockDelayMin * 60f).roundToInt()
+                breakMinSum += breakMin
+            }
+        } else {
+            val refEnd = nowMin ?: 1440f
+            val offSoFar = (refEnd - session.endMinuteOfDay).coerceAtLeast(0f)
+            if (offSoFar >= MIN_BREAK_MIN) {
+                evaluated++
+                responded++
+                lockSecSum += (lockDelayMin * 60f).roundToInt()
+                breakMinSum += offSoFar
+            } else {
+                pending++
+            }
+        }
+    }
+
+    return ReminderResponseStats(
+        evaluatedCount = evaluated,
+        respondedCount = responded,
+        pendingCount = pending,
+        avgLockSeconds = if (responded > 0) (lockSecSum.toFloat() / responded).roundToInt() else null,
+        avgBreakMinutes = if (responded > 0) (breakMinSum / responded).toFloat() else null
+    )
+}
+
 fun computePickupInsights(rawIntervals: List<UsageInterval>): PickupInsights {
     val merged = mergeCloseIntervals(rawIntervals)
     val pickupsPerHour = IntArray(24)
@@ -798,7 +892,7 @@ private fun formatHourRange(hour: Int): String {
     }
 }
 
-private fun formatGapDuration(minutes: Float?): String {
+internal fun formatGapDuration(minutes: Float?): String {
     if (minutes == null) return "—"
     if (minutes < 1f) return "<1 min"
     return formatDurationApp(minutes.roundToInt().toLong())

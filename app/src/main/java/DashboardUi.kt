@@ -198,6 +198,184 @@ internal fun ElapsedDayRow(
 }
 
 @Composable
+internal fun ReminderResponseCard(
+    stats: ReminderResponseStats,
+    totalReminders: Int,
+    accentColor: Color,
+    secondaryColor: Color,
+    isRemindersEnabled: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val pctText = stats.responseRatePct?.let { "$it%" } ?: "—"
+    val evalWord = if (stats.evaluatedCount == 1) "alert" else "alerts"
+    val pendingWord = if (stats.pendingCount == 1) "alert" else "alerts"
+    val untrackedCount = (totalReminders - stats.evaluatedCount - stats.pendingCount).coerceAtLeast(0)
+    val untrackedWord = if (untrackedCount == 1) "alert" else "alerts"
+    val untrackedSuffix = if (untrackedCount > 0) " · $untrackedCount untracked" else ""
+    val statusText = when {
+        stats.evaluatedCount > 0 && stats.pendingCount > 0 ->
+            "${stats.respondedCount} of ${stats.evaluatedCount} $evalWord made you pause · ${stats.pendingCount} waiting$untrackedSuffix"
+        stats.evaluatedCount > 0 ->
+            "${stats.respondedCount} of ${stats.evaluatedCount} $evalWord led to a 5+ min break$untrackedSuffix"
+        stats.pendingCount > 0 ->
+            "${stats.pendingCount} $pendingWord waiting — checking if you stay off for 5 min$untrackedSuffix"
+        untrackedCount > 0 ->
+            "$untrackedCount earlier $untrackedWord didn't have matching timestamps yet"
+        !isRemindersEnabled ->
+            "Reminders are off — enable Reminder Interval in Settings to track this"
+        else ->
+            "No alerts scored yet today"
+    }
+    val progress = if (stats.evaluatedCount > 0) {
+        (stats.respondedCount.toFloat() / stats.evaluatedCount.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .liquidGlass(DockShape)
+            .padding(horizontal = 18.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = "Reminder response",
+                    color = TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Counts when you lock your phone within 2 min of an alert and stay off for 5+ min.",
+                    color = TextMuted.copy(alpha = 0.78f),
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.5.sp
+                )
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    text = pctText,
+                    color = if (stats.responseRatePct != null) secondaryColor else TextMuted,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = TextStyle(fontFeatureSettings = "tnum")
+                )
+                if (stats.responseRatePct != null) {
+                    Text(
+                        text = "paused",
+                        color = TextMuted.copy(alpha = 0.72f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x1EFFFFFF))
+            ) {
+                if (progress > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progress)
+                            .height(6.dp)
+                            .clip(CircleShape)
+                            .background(accentColor)
+                    )
+                }
+            }
+            Text(
+                text = statusText,
+                color = TextMuted.copy(alpha = 0.74f),
+                fontSize = 11.sp,
+                style = TextStyle(fontFeatureSettings = "tnum")
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(Color(0x22FFFFFF))
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp)
+            ) {
+                Text(
+                    text = "Avg time to lock",
+                    color = TextMuted.copy(alpha = 0.76f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = formatLockDelay(stats.avgLockSeconds),
+                    color = TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = TextStyle(fontFeatureSettings = "tnum")
+                )
+                Text(
+                    text = "After an alert fires",
+                    color = TextMuted.copy(alpha = 0.58f),
+                    fontSize = 10.sp
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp)
+            ) {
+                Text(
+                    text = "Avg break length",
+                    color = TextMuted.copy(alpha = 0.76f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = formatGapDuration(stats.avgBreakMinutes),
+                    color = TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = TextStyle(fontFeatureSettings = "tnum")
+                )
+                Text(
+                    text = "Time spent off screen",
+                    color = TextMuted.copy(alpha = 0.58f),
+                    fontSize = 10.sp
+                )
+            }
+        }
+    }
+}
+
+private fun formatLockDelay(seconds: Int?): String {
+    if (seconds == null) return "—"
+    if (seconds < 60) return "${seconds}s"
+    val m = seconds / 60
+    val s = seconds % 60
+    return if (s == 0) "${m}m" else "${m}m ${s}s"
+}
+
+@Composable
 internal fun GlassToggleSwitch(
     checked: Boolean,
     accentColor: Color,
@@ -362,95 +540,25 @@ internal fun GlassPermissionBanner(
 }
 
 @Composable
-internal fun ReminderIntervalCard(
+internal fun SettingsTabContent(
     isTracking: Boolean,
-    isUsageAllowed: Boolean,
-    isNotifAllowed: Boolean,
+    onToggleTracking: (Boolean) -> Unit,
     alertHoursInput: String,
     alertMinutesInput: String,
     savedIntervalMinutes: Long,
-    onHoursChange: (String) -> Unit,
-    onMinutesChange: (String) -> Unit,
-    onIntervalDone: () -> Unit,
-    onToggleTracking: (Boolean) -> Unit,
-    colors: AnimatedThemeColors,
-    modifier: Modifier = Modifier
-) {
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .liquidGlass(DockShape)
-            .padding(horizontal = 18.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text(
-                    text = "REMINDER INTERVAL",
-                    color = TextMuted,
-                    fontSize = 10.sp,
-                    letterSpacing = 1.6.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = when {
-                        isTracking && isUsageAllowed && isNotifAllowed ->
-                            "Auto-applies · every ${formatDurationApp(savedIntervalMinutes)}"
-                        isTracking ->
-                            "Paused · grant permissions above"
-                        else ->
-                            "Turn on for live bar & alerts"
-                    },
-                    color = TextMuted.copy(alpha = 0.78f),
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            GlassToggleSwitch(
-                checked = isTracking,
-                accentColor = colors.accent,
-                onCheckedChange = onToggleTracking
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            GlassPillInput(
-                value = alertHoursInput,
-                unit = "hr",
-                maxDigits = 2,
-                onValueChange = onHoursChange,
-                onDone = onIntervalDone,
-                accentColor = colors.secondary,
-                modifier = Modifier.weight(1f)
-            )
-            GlassPillInput(
-                value = alertMinutesInput,
-                unit = "min",
-                maxDigits = 3,
-                onValueChange = onMinutesChange,
-                onDone = onIntervalDone,
-                accentColor = colors.secondary,
-                modifier = Modifier.weight(1f)
-            )
-        }
-    }
-}
-
-@Composable
-internal fun SettingsTabContent(
+    onAlertHoursChange: (String) -> Unit,
+    onAlertMinutesChange: (String) -> Unit,
+    onAlertDone: () -> Unit,
+    onSelectAlertPreset: (Long) -> Unit,
+    isTargetEnabled: Boolean,
+    onToggleTarget: (Boolean) -> Unit,
+    targetHoursInput: String,
+    targetMinutesInput: String,
+    savedTargetMinutes: Long,
+    onTargetHoursChange: (String) -> Unit,
+    onTargetMinutesChange: (String) -> Unit,
+    onTargetDone: () -> Unit,
+    onSelectTargetPreset: (Long) -> Unit,
     selectedFaceIndex: Int,
     onSelectFace: (Int) -> Unit,
     selectedPresetIndex: Int,
@@ -466,11 +574,16 @@ internal fun SettingsTabContent(
     onRequestBatteryUnrestricted: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
     val safeFaceIndex = selectedFaceIndex.coerceIn(0, DialStyleOptions.lastIndex)
     val safePresetIndex = selectedPresetIndex.coerceIn(0, MeshPresets.lastIndex)
     val activeFace = DialStyleOptions[safeFaceIndex]
     val activePreset = MeshPresets[safePresetIndex]
 
+    var showReminder by remember { mutableStateOf(false) }
+    var showTarget by remember { mutableStateOf(false) }
     var showStyles by remember { mutableStateOf(false) }
     var showThemes by remember { mutableStateOf(false) }
     var showPastHistory by remember { mutableStateOf(false) }
@@ -486,6 +599,182 @@ internal fun SettingsTabContent(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Reminder Interval card
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlass(DockShape)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            GlassSettingRow(
+                title = "Reminder Interval",
+                subtitle = if (isTracking) {
+                    "Every ${formatDurationApp(savedIntervalMinutes)} · Tap to edit"
+                } else {
+                    "Off · Tap to set time"
+                },
+                trailing = {
+                    GlassToggleSwitch(
+                        checked = isTracking,
+                        accentColor = colors.secondary,
+                        onCheckedChange = { enable ->
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            onToggleTracking(enable)
+                        }
+                    )
+                },
+                onClick = {
+                    showReminder = !showReminder
+                    if (showReminder) {
+                        showTarget = false
+                        showStyles = false
+                        showThemes = false
+                        showPastHistory = false
+                    }
+                }
+            )
+
+            AnimatedVisibility(
+                visible = showReminder,
+                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+            ) {
+                Column(
+                    modifier = Modifier.padding(top = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(Color(0x22FFFFFF))
+                    )
+                    DurationPresetRow(
+                        presetsMinutes = ReminderIntervalPresets,
+                        selectedMinutes = savedIntervalMinutes,
+                        accentColor = colors.secondary,
+                        onSelect = {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            onSelectAlertPreset(it)
+                        }
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        GlassPillInput(
+                            value = alertHoursInput,
+                            unit = "hr",
+                            maxDigits = 2,
+                            onValueChange = onAlertHoursChange,
+                            onDone = onAlertDone,
+                            accentColor = colors.secondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        GlassPillInput(
+                            value = alertMinutesInput,
+                            unit = "min",
+                            maxDigits = 3,
+                            onValueChange = onAlertMinutesChange,
+                            onDone = onAlertDone,
+                            accentColor = colors.secondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Daily Target card
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlass(DockShape)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            GlassSettingRow(
+                title = "Daily Target",
+                subtitle = if (isTargetEnabled) {
+                    "${formatDurationApp(savedTargetMinutes)} / day · Tap to edit"
+                } else {
+                    "Off · Tap to set goal"
+                },
+                trailing = {
+                    GlassToggleSwitch(
+                        checked = isTargetEnabled,
+                        accentColor = colors.accent,
+                        onCheckedChange = { enable ->
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            onToggleTarget(enable)
+                        }
+                    )
+                },
+                onClick = {
+                    showTarget = !showTarget
+                    if (showTarget) {
+                        showReminder = false
+                        showStyles = false
+                        showThemes = false
+                        showPastHistory = false
+                    }
+                }
+            )
+
+            AnimatedVisibility(
+                visible = showTarget,
+                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+            ) {
+                Column(
+                    modifier = Modifier.padding(top = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(Color(0x22FFFFFF))
+                    )
+                    DurationPresetRow(
+                        presetsMinutes = DailyTargetPresets,
+                        selectedMinutes = savedTargetMinutes,
+                        accentColor = colors.accent,
+                        onSelect = {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            onSelectTargetPreset(it)
+                        }
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        GlassPillInput(
+                            value = targetHoursInput,
+                            unit = "hr",
+                            maxDigits = 2,
+                            onValueChange = onTargetHoursChange,
+                            onDone = onTargetDone,
+                            accentColor = colors.accent,
+                            modifier = Modifier.weight(1f)
+                        )
+                        GlassPillInput(
+                            value = targetMinutesInput,
+                            unit = "min",
+                            maxDigits = 3,
+                            onValueChange = onTargetMinutesChange,
+                            onDone = onTargetDone,
+                            accentColor = colors.accent,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -508,6 +797,8 @@ internal fun SettingsTabContent(
                 onClick = {
                     showStyles = !showStyles
                     if (showStyles) {
+                        showReminder = false
+                        showTarget = false
                         showThemes = false
                         showPastHistory = false
                     }
@@ -568,6 +859,8 @@ internal fun SettingsTabContent(
                 onClick = {
                     showThemes = !showThemes
                     if (showThemes) {
+                        showReminder = false
+                        showTarget = false
                         showStyles = false
                         showPastHistory = false
                     }
@@ -642,6 +935,8 @@ internal fun SettingsTabContent(
                 onClick = {
                     showPastHistory = !showPastHistory
                     if (showPastHistory) {
+                        showReminder = false
+                        showTarget = false
                         showStyles = false
                         showThemes = false
                     }
@@ -747,7 +1042,7 @@ internal fun SettingsTabContent(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 PermissionStatusRow(
                     title = "Notifications",
-                    subtitle = if (isNotifAllowed) "Persistent bar & alerts enabled" else "Required for reminders",
+                    subtitle = if (isNotifAllowed) "Persistent bar, alerts & milestones" else "Required for reminders",
                     isGranted = isNotifAllowed,
                     grantedLabel = "Active",
                     actionLabel = "Allow",
@@ -1228,7 +1523,7 @@ private fun GlassOptionRow(
 }
 
 @Composable
-private fun PermissionStatusRow(
+internal fun PermissionStatusRow(
     title: String,
     subtitle: String,
     isGranted: Boolean,

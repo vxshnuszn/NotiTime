@@ -22,6 +22,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,11 +36,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
@@ -50,6 +54,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -74,6 +79,7 @@ class MainActivity : ComponentActivity() {
 
     private val prefs by lazy { getSharedPreferences(NotiTimePrefs.NAME, Context.MODE_PRIVATE) }
 
+    private var isOnboardingDone by mutableStateOf(true)
     private var isUsageAllowed by mutableStateOf(false)
     private var isNotifAllowed by mutableStateOf(false)
     private var isBatteryUnrestricted by mutableStateOf(true)
@@ -81,8 +87,13 @@ class MainActivity : ComponentActivity() {
     private var alertHoursInput by mutableStateOf("1")
     private var alertMinutesInput by mutableStateOf("0")
     private var savedIntervalMinutes by mutableLongStateOf(NotiTimePrefs.DEFAULT_INTERVAL_MINUTES)
+    private var targetHoursInput by mutableStateOf("3")
+    private var targetMinutesInput by mutableStateOf("0")
+    private var savedTargetMinutes by mutableLongStateOf(NotiTimePrefs.DEFAULT_DAILY_TARGET_MINUTES)
     private var isTracking by mutableStateOf(false)
+    private var isTargetEnabled by mutableStateOf(false)
     private var reminderCount by mutableIntStateOf(0)
+    private var todayReminderTimes by mutableStateOf<List<Float>>(emptyList())
     private var selectedAccentIndex by mutableIntStateOf(0)
     private var selectedFaceIndex by mutableIntStateOf(0)
     private var greeting by mutableStateOf("")
@@ -91,12 +102,16 @@ class MainActivity : ComponentActivity() {
     private var lastCheckedDate by mutableStateOf(LocalDate.now().toString())
 
     private var savedPastDates by mutableStateOf<List<LocalDate>>(emptyList())
+    private var pastRecordsByDate by mutableStateOf(emptyMap<LocalDate, DailyRecord>())
     private var viewingPastDate by mutableStateOf<LocalDate?>(null)
     private var pastDayRecord by mutableStateOf<DailyRecord?>(null)
     private var isLoadingPastDay by mutableStateOf(false)
 
     @Volatile
     private var lastBackfilledDate: LocalDate? = null
+
+    @Volatile
+    private var lastPastRecordsDate: LocalDate? = null
 
     @Volatile
     private var isRefreshingUsage = false
@@ -128,10 +143,28 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         isNotifAllowed = granted
+        if (granted) refreshDashboardData()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        val alreadyDone = prefs.getBoolean(NotiTimePrefs.KEY_ONBOARDING_DONE, false)
+        val alreadySeen = prefs.getBoolean(KEY_ONBOARDING_SEEN, false)
+        val wasOnboardingActive = savedInstanceState?.getBoolean(STATE_ONBOARDING_ACTIVE, false) ?: false
+
+        isOnboardingDone = when {
+            alreadyDone -> true
+            wasOnboardingActive -> false
+            alreadySeen -> {
+                prefs.edit().putBoolean(NotiTimePrefs.KEY_ONBOARDING_DONE, true).commit()
+                true
+            }
+            else -> {
+                prefs.edit().putBoolean(KEY_ONBOARDING_SEEN, true).commit()
+                false
+            }
+        }
 
         val savedTotal = NotiTimePrefs.clampInterval(
             prefs.getLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, NotiTimePrefs.DEFAULT_INTERVAL_MINUTES)
@@ -139,9 +172,31 @@ class MainActivity : ComponentActivity() {
         savedIntervalMinutes = savedTotal
         alertHoursInput = (savedTotal / 60L).toString()
         alertMinutesInput = (savedTotal % 60L).toString()
+
+        val savedTarget = NotiTimePrefs.clampTarget(
+            prefs.getLong(
+                NotiTimePrefs.KEY_DAILY_TARGET_MINUTES,
+                NotiTimePrefs.DEFAULT_DAILY_TARGET_MINUTES
+            )
+        )
+        savedTargetMinutes = savedTarget
+        targetHoursInput = (savedTarget / 60L).toString()
+        targetMinutesInput = (savedTarget % 60L).toString()
+
         isTracking = prefs.getBoolean(NotiTimePrefs.KEY_IS_TRACKING, false)
-        selectedAccentIndex = prefs.getInt(NotiTimePrefs.KEY_ACCENT_INDEX, 0).coerceIn(0, MeshPresets.lastIndex)
-        selectedFaceIndex = prefs.getInt("watch_face_index", 0).coerceIn(0, DialStyleOptions.lastIndex)
+        isTargetEnabled = prefs.getBoolean(NotiTimePrefs.KEY_IS_TARGET_ENABLED, false)
+
+        val defaultAccentIndex = MeshPresets.indexOfFirst {
+            it.name.equals("Oceanic Bliss", ignoreCase = true)
+        }.takeIf { it >= 0 } ?: 0
+        val defaultFaceIndex = DialStyleOptions.indexOfFirst {
+            it.name.equals("Hour Matrix", ignoreCase = true)
+        }.takeIf { it >= 0 } ?: 0
+
+        selectedAccentIndex = prefs.getInt(NotiTimePrefs.KEY_ACCENT_INDEX, defaultAccentIndex)
+            .coerceIn(0, MeshPresets.lastIndex)
+        selectedFaceIndex = prefs.getInt("watch_face_index", defaultFaceIndex)
+            .coerceIn(0, DialStyleOptions.lastIndex)
         refreshClockLabels()
 
         enableEdgeToEdge(
@@ -156,33 +211,9 @@ class MainActivity : ComponentActivity() {
             val isKeyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
             var selectedTab by rememberSaveable { mutableStateOf(AppTab.HOME) }
+            var insightsSection by rememberSaveable { mutableIntStateOf(0) } // 0 = Today, 1 = Trends
 
-            val mergedSessions = remember(usageData.intervals) {
-                mergeCloseIntervals(usageData.intervals)
-            }
-            val insights = remember(usageData.intervals) {
-                computePickupInsights(usageData.intervals)
-            }
-            val longestSessionMin = remember(mergedSessions, usageData.totalMinutes) {
-                val maxFromSessions = mergedSessions.maxOfOrNull {
-                    (it.endMinuteOfDay - it.startMinuteOfDay).toInt().coerceAtLeast(0)
-                } ?: 0
-                maxFromSessions.coerceIn(0, usageData.totalMinutes.toInt().coerceAtLeast(0))
-            }
-            val averageSessionMin = remember(mergedSessions) {
-                val realSessions = mergedSessions.filter {
-                    (it.endMinuteOfDay - it.startMinuteOfDay) >= 1f
-                }
-                if (realSessions.isEmpty()) 0L
-                else realSessions
-                    .map { (it.endMinuteOfDay - it.startMinuteOfDay) }
-                    .average()
-                    .roundToInt()
-                    .toLong()
-            }
-
-            LaunchedEffect(alertHoursInput, alertMinutesInput, isTracking) {
-                if (!isTracking) return@LaunchedEffect
+            LaunchedEffect(alertHoursInput, alertMinutesInput) {
                 val hours = alertHoursInput.toLongOrNull() ?: 0L
                 val mins = alertMinutesInput.toLongOrNull() ?: 0L
                 val rawTotal = hours * 60L + mins
@@ -192,19 +223,139 @@ class MainActivity : ComponentActivity() {
                 delay(900L)
                 savedIntervalMinutes = clamped
                 prefs.edit().putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, clamped).apply()
-                startTrackingService(clamped)
+                if (isTracking && isOnboardingDone) startTrackingService(clamped)
             }
 
-            val drawProgress = remember { Animatable(0f) }
-            var hasAnimatedDial by remember { mutableStateOf(false) }
-            LaunchedEffect(mergedSessions.isNotEmpty()) {
-                if (mergedSessions.isNotEmpty() && !hasAnimatedDial) {
-                    drawProgress.animateTo(1f, tween(850, easing = FastOutSlowInEasing))
-                    hasAnimatedDial = true
-                }
+            LaunchedEffect(targetHoursInput, targetMinutesInput) {
+                val hours = targetHoursInput.toLongOrNull() ?: 0L
+                val mins = targetMinutesInput.toLongOrNull() ?: 0L
+                val rawTotal = hours * 60L + mins
+                if (rawTotal <= 0L) return@LaunchedEffect
+                val clamped = NotiTimePrefs.clampTarget(rawTotal)
+                if (clamped == savedTargetMinutes) return@LaunchedEffect
+                delay(900L)
+                savedTargetMinutes = clamped
+                prefs.edit().putLong(NotiTimePrefs.KEY_DAILY_TARGET_MINUTES, clamped).apply()
+                if (isTargetEnabled && isOnboardingDone) persistTodayTarget(clamped)
             }
 
             NotiTimeTheme {
+                if (!isOnboardingDone) {
+                    OnboardingSlideshow(
+                        alertHoursInput = alertHoursInput,
+                        alertMinutesInput = alertMinutesInput,
+                        selectedIntervalMinutes = savedIntervalMinutes,
+                        onAlertHoursChange = { alertHoursInput = it },
+                        onAlertMinutesChange = { alertMinutesInput = it },
+                        onSelectAlertPreset = ::selectAlertPreset,
+                        targetHoursInput = targetHoursInput,
+                        targetMinutesInput = targetMinutesInput,
+                        selectedTargetMinutes = savedTargetMinutes,
+                        onTargetHoursChange = { targetHoursInput = it },
+                        onTargetMinutesChange = { targetMinutesInput = it },
+                        onSelectTargetPreset = ::selectTargetPreset,
+                        selectedFaceIndex = selectedFaceIndex,
+                        onSelectFace = { index ->
+                            selectedFaceIndex = index
+                            prefs.edit().putInt("watch_face_index", index).apply()
+                        },
+                        selectedPresetIndex = selectedAccentIndex,
+                        onSelectTheme = { index ->
+                            selectedAccentIndex = index
+                            prefs.edit().putInt(NotiTimePrefs.KEY_ACCENT_INDEX, index).apply()
+                        },
+                        isUsageAllowed = isUsageAllowed,
+                        isNotifAllowed = isNotifAllowed,
+                        isBatteryUnrestricted = isBatteryUnrestricted,
+                        onRequestUsageAccess = ::openUsageAccessSettings,
+                        onRequestNotifPermission = {
+                            askNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        },
+                        onRequestBatteryUnrestricted = ::openBatterySettings,
+                        colors = colors,
+                        onFinish = ::completeOnboarding
+                    )
+                    return@NotiTimeTheme
+                }
+
+                val todayDate = remember(lastCheckedDate) { LocalDate.parse(lastCheckedDate) }
+                val allRecordsByDate = remember(
+                    pastRecordsByDate,
+                    todayDate,
+                    usageData.totalMinutes,
+                    usageData.intervals,
+                    reminderCount,
+                    todayReminderTimes,
+                    isTargetEnabled,
+                    savedTargetMinutes
+                ) {
+                    val map = HashMap<LocalDate, DailyRecord>(pastRecordsByDate.size + 1)
+                    map.putAll(pastRecordsByDate)
+                    if (usageData.totalMinutes > 0L || usageData.intervals.isNotEmpty() || reminderCount > 0) {
+                        map[todayDate] = DailyRecord(
+                            date = todayDate,
+                            totalMinutes = usageData.totalMinutes,
+                            reminderCount = reminderCount,
+                            intervals = usageData.intervals,
+                            reminderTimes = todayReminderTimes,
+                            targetMinutes = if (isTargetEnabled) savedTargetMinutes else 0L
+                        )
+                    }
+                    map
+                }
+
+                val mergedSessions = remember(usageData.intervals) {
+                    mergeCloseIntervals(usageData.intervals)
+                }
+                val insights = remember(usageData.intervals) {
+                    computePickupInsights(usageData.intervals)
+                }
+                val evalMinute = (currentTimeMinutes * 2f).roundToInt() / 2f
+                val responseStats = remember(
+                    todayReminderTimes,
+                    usageData.intervals,
+                    evalMinute,
+                    usageData.hasActiveSession
+                ) {
+                    computeReminderResponseStats(
+                        reminderTimes = todayReminderTimes,
+                        rawIntervals = usageData.intervals,
+                        nowMinuteOfDay = evalMinute,
+                        hasActiveSession = usageData.hasActiveSession
+                    )
+                }
+                val longestSessionMin = remember(mergedSessions, usageData.totalMinutes) {
+                    val maxFromSessions = mergedSessions.maxOfOrNull {
+                        (it.endMinuteOfDay - it.startMinuteOfDay).toInt().coerceAtLeast(0)
+                    } ?: 0
+                    maxFromSessions.coerceIn(0, usageData.totalMinutes.toInt().coerceAtLeast(0))
+                }
+                val averageSessionMin = remember(mergedSessions) {
+                    val realSessions = mergedSessions.filter {
+                        (it.endMinuteOfDay - it.startMinuteOfDay) >= 1f
+                    }
+                    if (realSessions.isEmpty()) 0L
+                    else realSessions
+                        .map { (it.endMinuteOfDay - it.startMinuteOfDay) }
+                        .average()
+                        .roundToInt()
+                        .toLong()
+                }
+
+                val drawProgress = remember { Animatable(0f) }
+                var hasAnimatedDial by remember { mutableStateOf(false) }
+                LaunchedEffect(mergedSessions.isNotEmpty()) {
+                    if (mergedSessions.isNotEmpty() && !hasAnimatedDial) {
+                        drawProgress.animateTo(1f, tween(850, easing = FastOutSlowInEasing))
+                        hasAnimatedDial = true
+                    }
+                }
+
+                val needsNotifBanner = !isNotifAllowed &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        (isTracking || isTargetEnabled)
+                val needsBatteryBanner = !isBatteryUnrestricted && isTracking
+
                 MeshBackground(colors = colors) {
                     Box(modifier = Modifier.fillMaxSize()) {
                         AnimatedContent(
@@ -219,7 +370,6 @@ class MainActivity : ComponentActivity() {
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .statusBarsPadding()
-                                            .imePadding()
                                             .verticalScroll(rememberScrollState())
                                             .padding(horizontal = 16.dp)
                                             .navigationBarsPadding()
@@ -246,21 +396,18 @@ class MainActivity : ComponentActivity() {
                                             Text(
                                                 text = when {
                                                     isTracking && isUsageAllowed && isNotifAllowed ->
-                                                        "Tracking active · every ${formatDurationApp(savedIntervalMinutes)}"
+                                                        "Reminders active · every ${formatDurationApp(savedIntervalMinutes)}"
                                                     isTracking ->
-                                                        "Tracking paused · permission required"
+                                                        "Reminders paused · permission required"
                                                     else ->
-                                                        "Tracking paused"
+                                                        "Live dashboard · reminders off"
                                                 },
                                                 color = TextMuted,
                                                 fontSize = 13.sp
                                             )
                                         }
 
-                                        if (!isUsageAllowed ||
-                                            (!isNotifAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) ||
-                                            !isBatteryUnrestricted
-                                        ) {
+                                        if (!isUsageAllowed || needsNotifBanner || needsBatteryBanner) {
                                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                                 if (!isUsageAllowed) {
                                                     GlassPermissionBanner(
@@ -273,10 +420,10 @@ class MainActivity : ComponentActivity() {
                                                         onClick = ::openUsageAccessSettings
                                                     )
                                                 }
-                                                if (!isNotifAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                if (needsNotifBanner) {
                                                     GlassPermissionBanner(
                                                         title = "Notifications",
-                                                        description = "Needed for the persistent bar and alerts.",
+                                                        description = "Needed for the persistent bar, alerts & milestones.",
                                                         buttonText = "Allow",
                                                         buttonStart = colors.buttonStart,
                                                         buttonEnd = colors.buttonEnd,
@@ -284,7 +431,7 @@ class MainActivity : ComponentActivity() {
                                                         onClick = { askNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
                                                     )
                                                 }
-                                                if (!isBatteryUnrestricted) {
+                                                if (needsBatteryBanner) {
                                                     GlassPermissionBanner(
                                                         title = "Background Battery",
                                                         description = "Set to Unrestricted so One UI doesn't kill tracking.",
@@ -346,42 +493,15 @@ class MainActivity : ComponentActivity() {
                                                 drawProgress = { drawProgress.value },
                                                 styleIndex = selectedFaceIndex
                                             )
-                                        }
 
-                                        ReminderIntervalCard(
-                                            isTracking = isTracking,
-                                            isUsageAllowed = isUsageAllowed,
-                                            isNotifAllowed = isNotifAllowed,
-                                            alertHoursInput = alertHoursInput,
-                                            alertMinutesInput = alertMinutesInput,
-                                            savedIntervalMinutes = savedIntervalMinutes,
-                                            onHoursChange = { alertHoursInput = it },
-                                            onMinutesChange = { alertMinutesInput = it },
-                                            onIntervalDone = {
-                                                val interval = applyAndNormalizeInterval()
-                                                if (isTracking) startTrackingService(interval)
-                                            },
-                                            onToggleTracking = { enable ->
-                                                focusManager.clearFocus()
-                                                keyboardController?.hide()
-                                                if (enable) {
-                                                    val interval = applyAndNormalizeInterval()
-                                                    prefs.edit()
-                                                        .putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, interval)
-                                                        .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, true)
-                                                        .apply()
-                                                    isTracking = true
-                                                    startTrackingService(interval)
-                                                } else {
-                                                    prefs.edit()
-                                                        .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, false)
-                                                        .apply()
-                                                    isTracking = false
-                                                    stopService(Intent(this@MainActivity, ScreenTimeService::class.java))
-                                                }
-                                            },
-                                            colors = colors
-                                        )
+                                            ReminderResponseCard(
+                                                stats = responseStats,
+                                                totalReminders = reminderCount,
+                                                accentColor = colors.accent,
+                                                secondaryColor = colors.secondary,
+                                                isRemindersEnabled = isTracking
+                                            )
+                                        }
                                     }
                                 }
 
@@ -412,27 +532,85 @@ class MainActivity : ComponentActivity() {
                                                 letterSpacing = (-0.5).sp
                                             )
                                             Text(
-                                                text = "${insights.totalPickups} ${if (insights.totalPickups == 1) "pickup" else "pickups"} today",
+                                                text = when {
+                                                    insightsSection == 0 ->
+                                                        "${insights.totalPickups} ${if (insights.totalPickups == 1) "pickup" else "pickups"} today"
+                                                    isTargetEnabled ->
+                                                        "Daily target · ${formatDurationApp(savedTargetMinutes)}"
+                                                    else ->
+                                                        "Streaks & weekly trends"
+                                                },
                                                 color = TextMuted,
                                                 fontSize = 13.sp
                                             )
                                         }
 
-                                        if (!isUsageAllowed) {
-                                            GlassPermissionBanner(
-                                                title = "Usage Access",
-                                                description = "Grant access to view pickups and session insights.",
-                                                buttonText = "Grant",
-                                                buttonStart = colors.buttonStart,
-                                                buttonEnd = colors.buttonEnd,
-                                                onButtonColor = colors.onButton,
-                                                onClick = ::openUsageAccessSettings
-                                            )
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .liquidGlass(CircleShape)
+                                                .padding(4.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            listOf("Today", "Trends").forEachIndexed { idx, label ->
+                                                val isSelected = insightsSection == idx
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            if (isSelected) colors.accent.copy(alpha = 0.24f) else Color.Transparent
+                                                        )
+                                                        .border(
+                                                            width = 0.8.dp,
+                                                            color = if (isSelected) colors.accent.copy(alpha = 0.50f) else Color.Transparent,
+                                                            shape = CircleShape
+                                                        )
+                                                        .clickable(
+                                                            interactionSource = remember { MutableInteractionSource() },
+                                                            indication = null
+                                                        ) { insightsSection = idx }
+                                                        .padding(vertical = 9.dp)
+                                                ) {
+                                                    Text(
+                                                        text = label,
+                                                        color = if (isSelected) TextPrimary else TextMuted,
+                                                        fontSize = 13.sp,
+                                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        if (insightsSection == 0) {
+                                            if (!isUsageAllowed) {
+                                                GlassPermissionBanner(
+                                                    title = "Usage Access",
+                                                    description = "Grant access to view pickups and session insights.",
+                                                    buttonText = "Grant",
+                                                    buttonStart = colors.buttonStart,
+                                                    buttonEnd = colors.buttonEnd,
+                                                    onButtonColor = colors.onButton,
+                                                    onClick = ::openUsageAccessSettings
+                                                )
+                                            } else {
+                                                InsightsTabContent(
+                                                    insights = insights,
+                                                    accentColor = colors.accent,
+                                                    secondaryColor = colors.secondary
+                                                )
+                                            }
                                         } else {
-                                            InsightsTabContent(
-                                                insights = insights,
+                                            TrendsTabContent(
+                                                recordsByDate = allRecordsByDate,
+                                                today = todayDate,
+                                                isTargetEnabled = isTargetEnabled,
+                                                targetMinutes = savedTargetMinutes,
                                                 accentColor = colors.accent,
-                                                secondaryColor = colors.secondary
+                                                secondaryColor = colors.secondary,
+                                                onSelectPastDate = ::openPastDate,
+                                                onOpenSettings = { selectedTab = AppTab.SETTINGS }
                                             )
                                         }
                                     }
@@ -520,13 +698,34 @@ class MainActivity : ComponentActivity() {
                                                 letterSpacing = (-0.5).sp
                                             )
                                             Text(
-                                                text = "Display style, themes, past days & permissions",
+                                                text = "Reminders, target, styles, history & permissions",
                                                 color = TextMuted,
                                                 fontSize = 13.sp
                                             )
                                         }
 
                                         SettingsTabContent(
+                                            isTracking = isTracking,
+                                            onToggleTracking = ::setTrackingEnabled,
+                                            alertHoursInput = alertHoursInput,
+                                            alertMinutesInput = alertMinutesInput,
+                                            savedIntervalMinutes = savedIntervalMinutes,
+                                            onAlertHoursChange = { alertHoursInput = it },
+                                            onAlertMinutesChange = { alertMinutesInput = it },
+                                            onAlertDone = {
+                                                val interval = applyAndNormalizeInterval()
+                                                if (isTracking) startTrackingService(interval)
+                                            },
+                                            onSelectAlertPreset = ::selectAlertPreset,
+                                            isTargetEnabled = isTargetEnabled,
+                                            onToggleTarget = ::updateTargetEnabled,
+                                            targetHoursInput = targetHoursInput,
+                                            targetMinutesInput = targetMinutesInput,
+                                            savedTargetMinutes = savedTargetMinutes,
+                                            onTargetHoursChange = { targetHoursInput = it },
+                                            onTargetMinutesChange = { targetMinutesInput = it },
+                                            onTargetDone = { applyAndNormalizeTarget() },
+                                            onSelectTargetPreset = ::selectTargetPreset,
                                             selectedFaceIndex = selectedFaceIndex,
                                             onSelectFace = { index ->
                                                 selectedFaceIndex = index
@@ -558,11 +757,11 @@ class MainActivity : ComponentActivity() {
                             FloatingBottomTabBar(
                                 selectedTab = selectedTab,
                                 onSelectTab = { tab ->
-                                    if (tab != AppTab.HOME) {
+                                    if (tab != AppTab.SETTINGS) {
                                         focusManager.clearFocus()
                                         keyboardController?.hide()
                                     }
-                                    if (tab != AppTab.SETTINGS) {
+                                    if (tab != AppTab.SETTINGS && tab != AppTab.INSIGHTS) {
                                         clearPastDayView()
                                     }
                                     selectedTab = tab
@@ -589,6 +788,81 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(STATE_ONBOARDING_ACTIVE, !isOnboardingDone)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun completeOnboarding(enableReminders: Boolean, enableTarget: Boolean) {
+        val interval = applyAndNormalizeInterval()
+        val target = applyAndNormalizeTarget()
+
+        prefs.edit()
+            .putBoolean(NotiTimePrefs.KEY_ONBOARDING_DONE, true)
+            .putBoolean(KEY_ONBOARDING_SEEN, true)
+            .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, enableReminders)
+            .putBoolean(NotiTimePrefs.KEY_IS_TARGET_ENABLED, enableTarget)
+            .putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, interval)
+            .putLong(NotiTimePrefs.KEY_DAILY_TARGET_MINUTES, target)
+            .commit()
+
+        isTracking = enableReminders
+        isTargetEnabled = enableTarget
+        isOnboardingDone = true
+
+        if (enableTarget) {
+            persistTodayTarget(target)
+        }
+        if (enableReminders && isUsageAllowed && isNotifAllowed) {
+            startTrackingService(interval)
+        }
+    }
+
+    private fun setTrackingEnabled(enable: Boolean) {
+        if (enable) {
+            val interval = applyAndNormalizeInterval()
+            prefs.edit()
+                .putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, interval)
+                .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, true)
+                .apply()
+            isTracking = true
+            startTrackingService(interval)
+        } else {
+            prefs.edit()
+                .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, false)
+                .apply()
+            isTracking = false
+            stopService(Intent(this@MainActivity, ScreenTimeService::class.java))
+        }
+    }
+
+    private fun updateTargetEnabled(enable: Boolean) {
+        isTargetEnabled = enable
+        prefs.edit().putBoolean(NotiTimePrefs.KEY_IS_TARGET_ENABLED, enable).apply()
+        if (enable) {
+            val target = applyAndNormalizeTarget()
+            persistTodayTarget(target)
+        }
+    }
+
+    private fun selectAlertPreset(minutes: Long) {
+        val clamped = NotiTimePrefs.clampInterval(minutes)
+        savedIntervalMinutes = clamped
+        alertHoursInput = (clamped / 60L).toString()
+        alertMinutesInput = (clamped % 60L).toString()
+        prefs.edit().putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, clamped).apply()
+        if (isTracking && isOnboardingDone) startTrackingService(clamped)
+    }
+
+    private fun selectTargetPreset(minutes: Long) {
+        val clamped = NotiTimePrefs.clampTarget(minutes)
+        savedTargetMinutes = clamped
+        targetHoursInput = (clamped / 60L).toString()
+        targetMinutesInput = (clamped % 60L).toString()
+        prefs.edit().putLong(NotiTimePrefs.KEY_DAILY_TARGET_MINUTES, clamped).apply()
+        if (isTargetEnabled && isOnboardingDone) persistTodayTarget(clamped)
+    }
+
     private fun openPastDate(date: LocalDate) {
         viewingPastDate = date
         pastDayRecord = null
@@ -598,11 +872,14 @@ class MainActivity : ComponentActivity() {
             bgExecutor.execute {
                 val loaded = loadDayHistory(appCtx, date)
                 val todayDate = LocalDate.now()
-                val pastDates = DailyHistoryStore.getAvailableDates(appCtx)
-                    .filter { it.isBefore(todayDate) }
+                val allPast = DailyHistoryStore.loadAllRecords(appCtx)
+                    .filter { it.date.isBefore(todayDate) }
+                val pastDates = allPast.map { it.date }
+                val pastMap = allPast.associateBy { it.date }
                 refreshHandler.post {
                     if (!isFinishing && !isDestroyed) {
                         savedPastDates = pastDates
+                        pastRecordsByDate = pastMap
                         if (viewingPastDate == date) {
                             pastDayRecord = loaded
                             isLoadingPastDay = false
@@ -632,11 +909,51 @@ class MainActivity : ComponentActivity() {
         return interval
     }
 
+    private fun applyAndNormalizeTarget(): Long {
+        val hours = targetHoursInput.toLongOrNull() ?: 0L
+        val mins = targetMinutesInput.toLongOrNull() ?: 0L
+        val target = NotiTimePrefs.clampTarget(hours * 60L + mins)
+        savedTargetMinutes = target
+        targetHoursInput = (target / 60L).toString()
+        targetMinutesInput = (target % 60L).toString()
+        prefs.edit().putLong(NotiTimePrefs.KEY_DAILY_TARGET_MINUTES, target).apply()
+        if (isTargetEnabled && isOnboardingDone) persistTodayTarget(target)
+        return target
+    }
+
+    private fun persistTodayTarget(targetMinutes: Long) {
+        if (!isUsageAllowed || bgExecutor.isShutdown) return
+        val appCtx = applicationContext
+        val todayDate = LocalDate.now()
+        val snapTotal = usageData.totalMinutes
+        val snapReminders = reminderCount
+        val snapIntervals = usageData.intervals
+        try {
+            bgExecutor.execute {
+                if (snapTotal > 0L || snapIntervals.isNotEmpty() || snapReminders > 0) {
+                    DailyHistoryStore.saveDay(
+                        appCtx,
+                        DailyRecord(
+                            date = todayDate,
+                            totalMinutes = snapTotal,
+                            reminderCount = snapReminders,
+                            intervals = snapIntervals,
+                            targetMinutes = targetMinutes
+                        )
+                    )
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Shutting down
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        lastPastRecordsDate = null
         refreshDashboardData()
 
-        if (isTracking && isUsageAllowed && isNotifAllowed) {
+        if (isOnboardingDone && isTracking && isUsageAllowed && isNotifAllowed) {
             if (!ScreenTimeService.isRunning) {
                 val interval = NotiTimePrefs.clampInterval(
                     prefs.getLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, NotiTimePrefs.DEFAULT_INTERVAL_MINUTES)
@@ -734,15 +1051,18 @@ class MainActivity : ComponentActivity() {
         isUsageAllowed = usageAllowed
         if (!usageAllowed) {
             usageData = TodayUsageData(0L, emptyList(), false)
-            if (!bgExecutor.isShutdown) {
+            todayReminderTimes = emptyList()
+            if (lastPastRecordsDate != todayDate && !bgExecutor.isShutdown) {
                 val appCtx = applicationContext
                 try {
                     bgExecutor.execute {
-                        val pastDates = DailyHistoryStore.getAvailableDates(appCtx)
-                            .filter { it.isBefore(todayDate) }
+                        val allPast = DailyHistoryStore.loadAllRecords(appCtx)
+                            .filter { it.date.isBefore(todayDate) }
+                        lastPastRecordsDate = todayDate
                         refreshHandler.post {
                             if (!isFinishing && !isDestroyed) {
-                                savedPastDates = pastDates
+                                savedPastDates = allPast.map { it.date }
+                                pastRecordsByDate = allPast.associateBy { it.date }
                             }
                         }
                     }
@@ -753,6 +1073,8 @@ class MainActivity : ComponentActivity() {
         } else if (!isRefreshingUsage && !bgExecutor.isShutdown) {
             isRefreshingUsage = true
             val appCtx = applicationContext
+            val targetForToday = if (isTargetEnabled) savedTargetMinutes else 0L
+            val shouldReloadPast = lastPastRecordsDate != todayDate
             try {
                 bgExecutor.execute {
                     val result = try {
@@ -764,20 +1086,37 @@ class MainActivity : ComponentActivity() {
                         if (fresh.totalMinutes > 0L || fresh.intervals.isNotEmpty() || todayReminders > 0) {
                             DailyHistoryStore.saveDay(
                                 appCtx,
-                                DailyRecord(todayDate, fresh.totalMinutes, todayReminders, fresh.intervals)
+                                DailyRecord(
+                                    date = todayDate,
+                                    totalMinutes = fresh.totalMinutes,
+                                    reminderCount = todayReminders,
+                                    intervals = fresh.intervals,
+                                    targetMinutes = targetForToday
+                                )
                             )
                         }
-                        val pastDates = DailyHistoryStore.getAvailableDates(appCtx)
-                            .filter { it.isBefore(todayDate) }
-                        fresh to pastDates
+                        MilestoneChecker.maybeCheckMorningMilestones(appCtx, todayDate)
+                        val savedTimes = DailyHistoryStore.loadDay(appCtx, todayDate)?.reminderTimes.orEmpty()
+                        val reloadedPast = if (shouldReloadPast) {
+                            lastPastRecordsDate = todayDate
+                            DailyHistoryStore.loadAllRecords(appCtx)
+                                .filter { it.date.isBefore(todayDate) }
+                        } else {
+                            null
+                        }
+                        Triple(fresh, savedTimes, reloadedPast)
                     } finally {
                         isRefreshingUsage = false
                     }
                     refreshHandler.post {
                         if (!isFinishing && !isDestroyed) {
-                            savedPastDates = result.second
+                            result.third?.let { allPast ->
+                                savedPastDates = allPast.map { it.date }
+                                pastRecordsByDate = allPast.associateBy { it.date }
+                            }
                             if (isUsageAllowed) {
                                 usageData = result.first
+                                todayReminderTimes = result.second
                             }
                         }
                     }
@@ -802,5 +1141,10 @@ class MainActivity : ComponentActivity() {
             else -> "Good night"
         }
         todayLabel = LocalDate.now().format(DateHeaderFormatter).uppercase()
+    }
+
+    companion object {
+        private const val KEY_ONBOARDING_SEEN = "onboarding_seen"
+        private const val STATE_ONBOARDING_ACTIVE = "state_onboarding_active"
     }
 }
