@@ -13,15 +13,18 @@ import android.os.Process
 import androidx.core.content.ContextCompat
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlin.math.roundToInt
 
 object NotiTimePrefs {
     const val NAME = "notitime_prefs"
+    const val ONBOARDING_PREFS_NAME = "onboarding_prefs"
     const val KEY_INTERVAL_MINUTES = "interval_minutes"
     const val KEY_DAILY_TARGET_MINUTES = "daily_target_minutes"
     const val KEY_IS_TRACKING = "is_tracking"
     const val KEY_IS_TARGET_ENABLED = "is_target_enabled"
     const val KEY_ONBOARDING_DONE = "onboarding_done"
     const val KEY_ACCENT_INDEX = "accent_index"
+    const val KEY_WATCH_FACE_INDEX = "watch_face_index"
     const val KEY_REMINDER_DATE = "reminder_date"
     const val KEY_REMINDER_COUNT = "reminder_count"
     const val KEY_LAST_USED_DATE = "last_used_date"
@@ -56,6 +59,34 @@ data class TodayUsageData(
     val intervals: List<UsageInterval>,
     val hasActiveSession: Boolean = false
 )
+
+data class SessionStats(
+    val longestMinutes: Int,
+    val averageMinutes: Long
+)
+
+fun computeSessionStats(
+    mergedSessions: List<UsageInterval>,
+    totalMinutes: Long
+): SessionStats {
+    val safeTotal = totalMinutes.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+    val longest = (mergedSessions.maxOfOrNull {
+        (it.endMinuteOfDay - it.startMinuteOfDay).toInt().coerceAtLeast(0)
+    } ?: 0).coerceIn(0, safeTotal)
+
+    val realSessions = mergedSessions.filter {
+        (it.endMinuteOfDay - it.startMinuteOfDay) >= 1f
+    }
+    val average = if (realSessions.isEmpty()) {
+        0L
+    } else {
+        realSessions.map { it.endMinuteOfDay - it.startMinuteOfDay }
+            .average()
+            .roundToInt()
+            .toLong()
+    }
+    return SessionStats(longestMinutes = longest, averageMinutes = average)
+}
 
 @Suppress("DEPRECATION")
 fun hasUsageAccess(appContext: Context): Boolean {
@@ -215,27 +246,20 @@ fun loadDayHistory(appContext: Context, date: LocalDate): DailyRecord? {
         return null
     }
 
-    val mergedTotal = maxOf(saved?.totalMinutes ?: 0L, queried.totalMinutes)
-    val savedReminders = saved?.reminderCount ?: 0
-    val useQueriedIntervals = saved == null ||
-            (queried.totalMinutes > saved.totalMinutes && queried.intervals.isNotEmpty())
-
     val candidate = DailyRecord(
         date = date,
-        totalMinutes = mergedTotal,
-        reminderCount = savedReminders,
-        intervals = if (useQueriedIntervals) queried.intervals else saved.intervals,
+        totalMinutes = queried.totalMinutes,
+        reminderCount = saved?.reminderCount ?: 0,
+        intervals = queried.intervals,
         reminderTimes = saved?.reminderTimes.orEmpty(),
         targetMinutes = saved?.targetMinutes ?: 0L
     )
-    if (candidate.totalMinutes > 0L || candidate.intervals.isNotEmpty()) {
+    return if (candidate.totalMinutes > 0L || candidate.intervals.isNotEmpty() || saved != null) {
         DailyHistoryStore.saveDay(appContext, candidate)
+    } else {
+        saved
     }
-    return DailyHistoryStore.loadDay(appContext, date) ?: candidate
 }
-
-fun getTodayScreenTimeMinutes(appContext: Context): Long =
-    getTodayUsageData(appContext).totalMinutes
 
 fun mergeCloseIntervals(raw: List<UsageInterval>): List<UsageInterval> {
     if (raw.isEmpty()) return emptyList()

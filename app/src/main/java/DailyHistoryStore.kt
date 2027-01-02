@@ -27,7 +27,7 @@ object DailyHistoryStore {
     private fun dayFile(dir: File, date: LocalDate): File =
         File(dir, "$date.json")
 
-    fun saveDay(context: Context, record: DailyRecord) {
+    fun saveDay(context: Context, record: DailyRecord): DailyRecord {
         synchronized(lock) {
             val dir = historyDir(context)
             val target = dayFile(dir, record.date)
@@ -56,13 +56,23 @@ object DailyHistoryStore {
 
             val useNewIntervals = existing == null || (
                     record.intervals.isNotEmpty() && (
-                            incomingTotal > existingTotal ||
+                            existingIntervals.isEmpty() ||
+                                    incomingTotal > existingTotal ||
                                     (incomingTotal == existingTotal &&
                                             incomingMaxEnd >= existingMaxEnd &&
                                             incomingSum >= existingSum)
                             )
                     )
             val mergedIntervals = if (useNewIntervals) record.intervals else existingIntervals
+
+            val mergedRecord = DailyRecord(
+                date = record.date,
+                totalMinutes = mergedTotal,
+                reminderCount = mergedReminders,
+                intervals = mergedIntervals,
+                reminderTimes = mergedReminderTimes,
+                targetMinutes = mergedTarget
+            )
 
             val intervalsMeaningfullyChanged = useNewIntervals && (
                     mergedIntervals.size != existingIntervals.size ||
@@ -75,7 +85,7 @@ object DailyHistoryStore {
                     mergedTarget != existingTarget ||
                     mergedReminderTimes.size != existingReminderTimes.size ||
                     intervalsMeaningfullyChanged
-            if (!changed) return
+            if (!changed) return existing ?: mergedRecord
 
             val arr = JSONArray()
             mergedIntervals.forEach { iv ->
@@ -98,13 +108,17 @@ object DailyHistoryStore {
                 .put("targetMinutes", mergedTarget)
 
             val tmp = File(dir, "${record.date}.json.tmp")
-            tmp.writeText(json.toString())
-            if (!tmp.renameTo(target)) {
-                target.writeText(json.toString())
-                tmp.delete()
+            try {
+                tmp.writeText(json.toString())
+                if (!tmp.renameTo(target)) {
+                    target.writeText(json.toString())
+                }
+            } finally {
+                if (tmp.exists()) tmp.delete()
             }
 
             if (isNewDay) pruneOldDays(dir)
+            return mergedRecord
         }
     }
 
@@ -120,15 +134,6 @@ object DailyHistoryStore {
                 .listFiles { f -> f.isFile && f.extension == "json" }
                 ?.mapNotNull { readFile(it) }
                 ?.sortedByDescending { it.date }
-                ?: emptyList()
-        }
-
-    fun getAvailableDates(context: Context): List<LocalDate> =
-        synchronized(lock) {
-            historyDir(context)
-                .listFiles { f -> f.isFile && f.extension == "json" }
-                ?.mapNotNull { runCatching { LocalDate.parse(it.nameWithoutExtension) }.getOrNull() }
-                ?.sortedDescending()
                 ?: emptyList()
         }
 
@@ -159,7 +164,7 @@ object DailyHistoryStore {
                 val obj = arr.optJSONObject(i) ?: continue
                 val start = obj.optDouble("s", 0.0).toFloat().coerceIn(0f, 1440f)
                 val end = obj.optDouble("e", 0.0).toFloat().coerceIn(0f, 1440f)
-                if (end >= start) intervals.add(UsageInterval(start, end))
+                if (end > start) intervals.add(UsageInterval(start, end))
             }
             val rtArr = json.optJSONArray("reminderTimes") ?: JSONArray()
             val reminderTimes = ArrayList<Float>(rtArr.length())

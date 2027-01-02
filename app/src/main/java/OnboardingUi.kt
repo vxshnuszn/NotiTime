@@ -30,7 +30,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -57,8 +56,6 @@ import androidx.compose.ui.unit.sp
 internal val ReminderIntervalPresets = listOf(15L, 30L, 45L, 60L, 120L)
 internal val DailyTargetPresets = listOf(60L, 120L, 180L, 240L, 300L, 360L)
 
-private val PresetChipShape = RoundedCornerShape(999.dp)
-
 @Composable
 internal fun DurationPresetRow(
     presetsMinutes: List<Long>,
@@ -78,14 +75,14 @@ internal fun DurationPresetRow(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .weight(1f)
-                    .clip(PresetChipShape)
+                    .clip(CircleShape)
                     .background(
                         if (isSelected) accentColor.copy(alpha = 0.24f) else Color(0x12FFFFFF)
                     )
                     .border(
                         width = if (isSelected) 1.dp else 0.7.dp,
                         color = if (isSelected) accentColor.copy(alpha = 0.65f) else Color(0x22FFFFFF),
-                        shape = PresetChipShape
+                        shape = CircleShape
                     )
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
@@ -226,191 +223,45 @@ internal fun OnboardingSlideshow(
                 label = "onboardingSlide"
             ) { currentStep ->
                 when (currentStep) {
-                    0 -> Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "STEP 1 OF 3",
-                                color = colors.secondary,
-                                fontSize = 11.sp,
-                                letterSpacing = 1.5.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "Reminder Interval",
-                                color = TextPrimary,
-                                fontSize = 30.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = (-0.5).sp
-                            )
-                            Text(
-                                text = "Keep a live screen-time bar in your notification shade and get a gentle nudge each time you cross your interval.",
-                                color = TextMuted,
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp
-                            )
-                        }
+                    0 -> DurationSetupStep(
+                        eyebrow = "STEP 1 OF 3",
+                        title = "Reminder Interval",
+                        description = "Keep a live screen-time bar in your notification shade and get a gentle nudge each time you cross your interval.",
+                        cardLabel = "ALERT EVERY",
+                        previewText = formatDurationApp(previewInterval),
+                        presetsMinutes = ReminderIntervalPresets,
+                        selectedMinutes = previewInterval,
+                        hoursInput = alertHoursInput,
+                        minutesInput = alertMinutesInput,
+                        accentColor = colors.secondary,
+                        onSelectPreset = {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            onSelectAlertPreset(it)
+                        },
+                        onHoursChange = onAlertHoursChange,
+                        onMinutesChange = onAlertMinutesChange
+                    )
 
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .liquidGlass(DockShape)
-                                .padding(horizontal = 18.dp, vertical = 18.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "ALERT EVERY",
-                                    color = TextMuted,
-                                    fontSize = 10.sp,
-                                    letterSpacing = 1.5.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = formatDurationApp(previewInterval),
-                                    color = colors.secondary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    style = TextStyle(fontFeatureSettings = "tnum")
-                                )
-                            }
-                            DurationPresetRow(
-                                presetsMinutes = ReminderIntervalPresets,
-                                selectedMinutes = previewInterval,
-                                accentColor = colors.secondary,
-                                onSelect = {
-                                    focusManager.clearFocus()
-                                    keyboardController?.hide()
-                                    onSelectAlertPreset(it)
-                                }
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                GlassPillInput(
-                                    value = alertHoursInput,
-                                    unit = "hr",
-                                    maxDigits = 2,
-                                    onValueChange = onAlertHoursChange,
-                                    accentColor = colors.secondary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                GlassPillInput(
-                                    value = alertMinutesInput,
-                                    unit = "min",
-                                    maxDigits = 3,
-                                    onValueChange = onAlertMinutesChange,
-                                    accentColor = colors.secondary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-
-                        Text(
-                            text = "Don't need it right now? You can enable or change this anytime in Settings.",
-                            color = TextMuted.copy(alpha = 0.72f),
-                            fontSize = 12.sp,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-
-                    1 -> Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "STEP 2 OF 3",
-                                color = colors.accent,
-                                fontSize = 11.sp,
-                                letterSpacing = 1.5.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "Daily Screen-Time Target",
-                                color = TextPrimary,
-                                fontSize = 30.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = (-0.5).sp
-                            )
-                            Text(
-                                text = "Set a daily goal to unlock your 12-week streak heatmap and morning milestone notifications.",
-                                color = TextMuted,
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp
-                            )
-                        }
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .liquidGlass(DockShape)
-                                .padding(horizontal = 18.dp, vertical = 18.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "DAILY GOAL",
-                                    color = TextMuted,
-                                    fontSize = 10.sp,
-                                    letterSpacing = 1.5.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = "${formatDurationApp(previewTarget)} / day",
-                                    color = colors.accent,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    style = TextStyle(fontFeatureSettings = "tnum")
-                                )
-                            }
-                            DurationPresetRow(
-                                presetsMinutes = DailyTargetPresets,
-                                selectedMinutes = previewTarget,
-                                accentColor = colors.accent,
-                                onSelect = {
-                                    focusManager.clearFocus()
-                                    keyboardController?.hide()
-                                    onSelectTargetPreset(it)
-                                }
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                GlassPillInput(
-                                    value = targetHoursInput,
-                                    unit = "hr",
-                                    maxDigits = 2,
-                                    onValueChange = onTargetHoursChange,
-                                    accentColor = colors.accent,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                GlassPillInput(
-                                    value = targetMinutesInput,
-                                    unit = "min",
-                                    maxDigits = 3,
-                                    onValueChange = onTargetMinutesChange,
-                                    accentColor = colors.accent,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-
-                        Text(
-                            text = "Don't need it right now? You can enable or change this anytime in Settings.",
-                            color = TextMuted.copy(alpha = 0.72f),
-                            fontSize = 12.sp,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
+                    1 -> DurationSetupStep(
+                        eyebrow = "STEP 2 OF 3",
+                        title = "Daily Screen-Time Target",
+                        description = "Set a daily goal to unlock your 12-week streak heatmap and morning milestone notifications.",
+                        cardLabel = "DAILY GOAL",
+                        previewText = "${formatDurationApp(previewTarget)} / day",
+                        presetsMinutes = DailyTargetPresets,
+                        selectedMinutes = previewTarget,
+                        hoursInput = targetHoursInput,
+                        minutesInput = targetMinutesInput,
+                        accentColor = colors.accent,
+                        onSelectPreset = {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            onSelectTargetPreset(it)
+                        },
+                        onHoursChange = onTargetHoursChange,
+                        onMinutesChange = onTargetMinutesChange
+                    )
 
                     else -> Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -436,7 +287,6 @@ internal fun OnboardingSlideshow(
                             )
                         }
 
-                        // Permissions card
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -486,7 +336,6 @@ internal fun OnboardingSlideshow(
                             )
                         }
 
-                        // Appearance card (Display Style + Color Theme)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -495,26 +344,10 @@ internal fun OnboardingSlideshow(
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "DISPLAY STYLE",
-                                        color = TextMuted,
-                                        fontSize = 10.sp,
-                                        letterSpacing = 1.6.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = DialStyleOptions[safeFaceIndex].subtitle,
-                                        color = TextMuted.copy(alpha = 0.72f),
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                                SectionCaptionRow(
+                                    label = "DISPLAY STYLE",
+                                    caption = DialStyleOptions[safeFaceIndex].subtitle
+                                )
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -522,34 +355,13 @@ internal fun OnboardingSlideshow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     DialStyleOptions.forEachIndexed { idx, option ->
-                                        val isSelected = idx == safeFaceIndex
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .clip(PresetChipShape)
-                                                .background(
-                                                    if (isSelected) colors.accent.copy(alpha = 0.24f) else Color(0x12FFFFFF)
-                                                )
-                                                .border(
-                                                    width = if (isSelected) 1.dp else 0.7.dp,
-                                                    color = if (isSelected) colors.accent.copy(alpha = 0.65f) else Color(0x22FFFFFF),
-                                                    shape = PresetChipShape
-                                                )
-                                                .clickable(
-                                                    interactionSource = remember { MutableInteractionSource() },
-                                                    indication = null
-                                                ) { onSelectFace(idx) }
-                                                .padding(horizontal = 14.dp, vertical = 8.dp)
-                                        ) {
-                                            Text(
-                                                text = option.name,
-                                                color = if (isSelected) TextPrimary else TextMuted,
-                                                fontSize = 12.sp,
-                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                                maxLines = 1,
-                                                softWrap = false
-                                            )
-                                        }
+                                        OnboardingOptionChip(
+                                            label = option.name,
+                                            isSelected = idx == safeFaceIndex,
+                                            tintColor = colors.accent,
+                                            selectedBgAlpha = 0.24f,
+                                            onClick = { onSelectFace(idx) }
+                                        )
                                     }
                                 }
                             }
@@ -562,26 +374,10 @@ internal fun OnboardingSlideshow(
                             )
 
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "COLOR THEME",
-                                        color = TextMuted,
-                                        fontSize = 10.sp,
-                                        letterSpacing = 1.6.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = MeshPresets[safePresetIndex].pairLabel,
-                                        color = TextMuted.copy(alpha = 0.72f),
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                                SectionCaptionRow(
+                                    label = "COLOR THEME",
+                                    caption = MeshPresets[safePresetIndex].pairLabel
+                                )
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -589,51 +385,31 @@ internal fun OnboardingSlideshow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     MeshPresets.forEachIndexed { idx, theme ->
-                                        val isSelected = idx == safePresetIndex
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                            modifier = Modifier
-                                                .clip(PresetChipShape)
-                                                .background(
-                                                    if (isSelected) theme.secondary.copy(alpha = 0.22f) else Color(0x12FFFFFF)
-                                                )
-                                                .border(
-                                                    width = if (isSelected) 1.dp else 0.7.dp,
-                                                    color = if (isSelected) theme.secondary.copy(alpha = 0.65f) else Color(0x22FFFFFF),
-                                                    shape = PresetChipShape
-                                                )
-                                                .clickable(
-                                                    interactionSource = remember { MutableInteractionSource() },
-                                                    indication = null
-                                                ) { onSelectTheme(idx) }
-                                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(12.dp)
-                                                    .clip(CircleShape)
-                                                    .background(
-                                                        Brush.linearGradient(
-                                                            listOf(
-                                                                theme.bgTopLeft,
-                                                                theme.orbTopRight,
-                                                                theme.bgMid,
-                                                                theme.bgBottomRight
+                                        OnboardingOptionChip(
+                                            label = theme.name,
+                                            isSelected = idx == safePresetIndex,
+                                            tintColor = theme.secondary,
+                                            selectedBgAlpha = 0.22f,
+                                            leading = {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(12.dp)
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            Brush.linearGradient(
+                                                                listOf(
+                                                                    theme.bgTopLeft,
+                                                                    theme.orbTopRight,
+                                                                    theme.bgMid,
+                                                                    theme.bgBottomRight
+                                                                )
                                                             )
                                                         )
-                                                    )
-                                                    .border(0.6.dp, Color(0x44FFFFFF), CircleShape)
-                                            )
-                                            Text(
-                                                text = theme.name,
-                                                color = if (isSelected) TextPrimary else TextMuted,
-                                                fontSize = 12.sp,
-                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                                maxLines = 1,
-                                                softWrap = false
-                                            )
-                                        }
+                                                        .border(0.6.dp, Color(0x44FFFFFF), CircleShape)
+                                                )
+                                            },
+                                            onClick = { onSelectTheme(idx) }
+                                        )
                                     }
                                 }
                             }
@@ -723,5 +499,185 @@ internal fun OnboardingSlideshow(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DurationSetupStep(
+    eyebrow: String,
+    title: String,
+    description: String,
+    cardLabel: String,
+    previewText: String,
+    presetsMinutes: List<Long>,
+    selectedMinutes: Long,
+    hoursInput: String,
+    minutesInput: String,
+    accentColor: Color,
+    onSelectPreset: (Long) -> Unit,
+    onHoursChange: (String) -> Unit,
+    onMinutesChange: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = eyebrow,
+                color = accentColor,
+                fontSize = 11.sp,
+                letterSpacing = 1.5.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = title,
+                color = TextPrimary,
+                fontSize = 30.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = (-0.5).sp
+            )
+            Text(
+                text = description,
+                color = TextMuted,
+                fontSize = 14.sp,
+                lineHeight = 20.sp
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlass(DockShape)
+                .padding(horizontal = 18.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = cardLabel,
+                    color = TextMuted,
+                    fontSize = 10.sp,
+                    letterSpacing = 1.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = previewText,
+                    color = accentColor,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = TextStyle(fontFeatureSettings = "tnum")
+                )
+            }
+            DurationPresetRow(
+                presetsMinutes = presetsMinutes,
+                selectedMinutes = selectedMinutes,
+                accentColor = accentColor,
+                onSelect = onSelectPreset
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                GlassPillInput(
+                    value = hoursInput,
+                    unit = "hr",
+                    maxDigits = 2,
+                    onValueChange = onHoursChange,
+                    accentColor = accentColor,
+                    modifier = Modifier.weight(1f)
+                )
+                GlassPillInput(
+                    value = minutesInput,
+                    unit = "min",
+                    maxDigits = 3,
+                    onValueChange = onMinutesChange,
+                    accentColor = accentColor,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        Text(
+            text = "Don't need it right now? You can enable or change this anytime in Settings.",
+            color = TextMuted.copy(alpha = 0.72f),
+            fontSize = 12.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+private fun SectionCaptionRow(
+    label: String,
+    caption: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = TextMuted,
+            fontSize = 10.sp,
+            letterSpacing = 1.6.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false
+        )
+        Text(
+            text = caption,
+            color = TextMuted.copy(alpha = 0.72f),
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+@Composable
+private fun OnboardingOptionChip(
+    label: String,
+    isSelected: Boolean,
+    tintColor: Color,
+    selectedBgAlpha: Float,
+    leading: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(
+                if (isSelected) tintColor.copy(alpha = selectedBgAlpha) else Color(0x12FFFFFF)
+            )
+            .border(
+                width = if (isSelected) 1.dp else 0.7.dp,
+                color = if (isSelected) tintColor.copy(alpha = 0.65f) else Color(0x22FFFFFF),
+                shape = CircleShape
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = if (leading != null) 12.dp else 14.dp, vertical = 8.dp)
+    ) {
+        if (leading != null) {
+            leading()
+        }
+        Text(
+            text = label,
+            color = if (isSelected) TextPrimary else TextMuted,
+            fontSize = 12.sp,
+            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }

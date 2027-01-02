@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -80,6 +79,92 @@ import kotlin.math.roundToInt
 private val PastDayRowFormatter = DateTimeFormatter.ofPattern("EEE, d MMM yyyy")
 private val PastDayTitleFormatter = DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy")
 private val PastDayShortFormatter = DateTimeFormatter.ofPattern("d MMM")
+
+private enum class SettingsSection { REMINDER, TARGET, STYLES, THEMES, HISTORY }
+
+@Composable
+internal fun SummaryStatGrid(
+    totalMinutes: Long,
+    longestMinutes: Int,
+    averageMinutes: Long,
+    reminderCount: Int,
+    colors: AnimatedThemeColors
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
+            StatPill(
+                label = "Total Time",
+                value = formatDurationApp(totalMinutes),
+                dotColor = colors.secondary,
+                modifier = Modifier.weight(1f)
+            )
+            StatPill(
+                label = "Longest",
+                value = formatDurationApp(longestMinutes.toLong()),
+                dotColor = colors.accent,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
+            StatPill(
+                label = "Avg Session",
+                value = formatDurationApp(averageMinutes),
+                dotColor = Color(0xE6FFFFFF),
+                modifier = Modifier.weight(1f)
+            )
+            StatPill(
+                label = "Reminders",
+                value = "$reminderCount ${if (reminderCount == 1) "time" else "times"}",
+                dotColor = colors.secondary,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+internal fun GlassSegmentedToggle(
+    options: List<String>,
+    selectedIndex: Int,
+    accentColor: Color,
+    onSelect: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .liquidGlass(CircleShape)
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        options.forEachIndexed { idx, label ->
+            val isSelected = selectedIndex == idx
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(CircleShape)
+                    .background(if (isSelected) accentColor.copy(alpha = 0.24f) else Color.Transparent)
+                    .border(
+                        width = 0.8.dp,
+                        color = if (isSelected) accentColor.copy(alpha = 0.50f) else Color.Transparent,
+                        shape = CircleShape
+                    )
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { onSelect(idx) }
+                    .padding(vertical = 9.dp)
+            ) {
+                Text(
+                    text = label,
+                    color = if (isSelected) TextPrimary else TextMuted,
+                    fontSize = 13.sp,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                )
+            }
+        }
+    }
+}
 
 @Composable
 internal fun StatPill(
@@ -209,18 +294,15 @@ internal fun ReminderResponseCard(
     val pctText = stats.responseRatePct?.let { "$it%" } ?: "—"
     val evalWord = if (stats.evaluatedCount == 1) "alert" else "alerts"
     val pendingWord = if (stats.pendingCount == 1) "alert" else "alerts"
-    val untrackedCount = (totalReminders - stats.evaluatedCount - stats.pendingCount).coerceAtLeast(0)
-    val untrackedWord = if (untrackedCount == 1) "alert" else "alerts"
-    val untrackedSuffix = if (untrackedCount > 0) " · $untrackedCount untracked" else ""
     val statusText = when {
         stats.evaluatedCount > 0 && stats.pendingCount > 0 ->
-            "${stats.respondedCount} of ${stats.evaluatedCount} $evalWord made you pause · ${stats.pendingCount} waiting$untrackedSuffix"
+            "${stats.respondedCount} of ${stats.evaluatedCount} $evalWord made you pause · ${stats.pendingCount} waiting"
         stats.evaluatedCount > 0 ->
-            "${stats.respondedCount} of ${stats.evaluatedCount} $evalWord led to a 5+ min break$untrackedSuffix"
+            "${stats.respondedCount} of ${stats.evaluatedCount} $evalWord led to a 5+ min break"
         stats.pendingCount > 0 ->
-            "${stats.pendingCount} $pendingWord waiting — checking if you stay off for 5 min$untrackedSuffix"
-        untrackedCount > 0 ->
-            "$untrackedCount earlier $untrackedWord didn't have matching timestamps yet"
+            "${stats.pendingCount} $pendingWord waiting — checking if you stay off for 5 min"
+        totalReminders > 0 ->
+            "Alerts recorded — waiting for session data"
         !isRemindersEnabled ->
             "Reminders are off — enable Reminder Interval in Settings to track this"
         else ->
@@ -572,7 +654,8 @@ internal fun SettingsTabContent(
     onRequestUsageAccess: () -> Unit,
     onRequestNotifPermission: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    today: LocalDate = LocalDate.now()
 ) {
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -582,434 +665,284 @@ internal fun SettingsTabContent(
     val activeFace = DialStyleOptions[safeFaceIndex]
     val activePreset = MeshPresets[safePresetIndex]
 
-    var showReminder by remember { mutableStateOf(false) }
-    var showTarget by remember { mutableStateOf(false) }
-    var showStyles by remember { mutableStateOf(false) }
-    var showThemes by remember { mutableStateOf(false) }
-    var showPastHistory by remember { mutableStateOf(false) }
+    var expandedSection by remember { mutableStateOf<SettingsSection?>(null) }
     var showDatePicker by remember { mutableStateOf(false) }
 
-    val today = LocalDate.now()
-    val yesterday = today.minusDays(1)
+    val yesterday = remember(today) { today.minusDays(1) }
     val recentSavedDates = remember(savedPastDates, yesterday) {
         savedPastDates.filter { it.isBefore(yesterday) }.take(4)
+    }
+
+    fun toggleSection(section: SettingsSection) {
+        focusManager.clearFocus()
+        keyboardController?.hide()
+        expandedSection = if (expandedSection == section) null else section
     }
 
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Reminder Interval card
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlass(DockShape)
-                .padding(horizontal = 16.dp, vertical = 14.dp)
-        ) {
-            GlassSettingRow(
-                title = "Reminder Interval",
-                subtitle = if (isTracking) {
-                    "Every ${formatDurationApp(savedIntervalMinutes)} · Tap to edit"
-                } else {
-                    "Off · Tap to set time"
-                },
-                trailing = {
-                    GlassToggleSwitch(
-                        checked = isTracking,
-                        accentColor = colors.secondary,
-                        onCheckedChange = { enable ->
-                            focusManager.clearFocus()
-                            keyboardController?.hide()
-                            onToggleTracking(enable)
-                        }
-                    )
-                },
-                onClick = {
-                    showReminder = !showReminder
-                    if (showReminder) {
-                        showTarget = false
-                        showStyles = false
-                        showThemes = false
-                        showPastHistory = false
+        ExpandableSettingsCard(
+            title = "Reminder Interval",
+            subtitle = if (isTracking) {
+                "Every ${formatDurationApp(savedIntervalMinutes)} · Tap to edit"
+            } else {
+                "Off · Tap to set time"
+            },
+            expanded = expandedSection == SettingsSection.REMINDER,
+            onToggleExpand = { toggleSection(SettingsSection.REMINDER) },
+            trailing = {
+                GlassToggleSwitch(
+                    checked = isTracking,
+                    accentColor = colors.secondary,
+                    onCheckedChange = { enable ->
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                        onToggleTracking(enable)
                     }
+                )
+            }
+        ) {
+            DurationPresetRow(
+                presetsMinutes = ReminderIntervalPresets,
+                selectedMinutes = savedIntervalMinutes,
+                accentColor = colors.secondary,
+                onSelect = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    onSelectAlertPreset(it)
                 }
             )
-
-            AnimatedVisibility(
-                visible = showReminder,
-                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
-                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(top = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(1.dp)
-                            .background(Color(0x22FFFFFF))
-                    )
-                    DurationPresetRow(
-                        presetsMinutes = ReminderIntervalPresets,
-                        selectedMinutes = savedIntervalMinutes,
-                        accentColor = colors.secondary,
-                        onSelect = {
-                            focusManager.clearFocus()
-                            keyboardController?.hide()
-                            onSelectAlertPreset(it)
-                        }
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        GlassPillInput(
-                            value = alertHoursInput,
-                            unit = "hr",
-                            maxDigits = 2,
-                            onValueChange = onAlertHoursChange,
-                            onDone = onAlertDone,
-                            accentColor = colors.secondary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        GlassPillInput(
-                            value = alertMinutesInput,
-                            unit = "min",
-                            maxDigits = 3,
-                            onValueChange = onAlertMinutesChange,
-                            onDone = onAlertDone,
-                            accentColor = colors.secondary,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
+                GlassPillInput(
+                    value = alertHoursInput,
+                    unit = "hr",
+                    maxDigits = 2,
+                    onValueChange = onAlertHoursChange,
+                    onDone = onAlertDone,
+                    accentColor = colors.secondary,
+                    modifier = Modifier.weight(1f)
+                )
+                GlassPillInput(
+                    value = alertMinutesInput,
+                    unit = "min",
+                    maxDigits = 3,
+                    onValueChange = onAlertMinutesChange,
+                    onDone = onAlertDone,
+                    accentColor = colors.secondary,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
 
-        // Daily Target card
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlass(DockShape)
-                .padding(horizontal = 16.dp, vertical = 14.dp)
-        ) {
-            GlassSettingRow(
-                title = "Daily Target",
-                subtitle = if (isTargetEnabled) {
-                    "${formatDurationApp(savedTargetMinutes)} / day · Tap to edit"
-                } else {
-                    "Off · Tap to set goal"
-                },
-                trailing = {
-                    GlassToggleSwitch(
-                        checked = isTargetEnabled,
-                        accentColor = colors.accent,
-                        onCheckedChange = { enable ->
-                            focusManager.clearFocus()
-                            keyboardController?.hide()
-                            onToggleTarget(enable)
-                        }
-                    )
-                },
-                onClick = {
-                    showTarget = !showTarget
-                    if (showTarget) {
-                        showReminder = false
-                        showStyles = false
-                        showThemes = false
-                        showPastHistory = false
+        ExpandableSettingsCard(
+            title = "Daily Target",
+            subtitle = if (isTargetEnabled) {
+                "${formatDurationApp(savedTargetMinutes)} / day · Tap to edit"
+            } else {
+                "Off · Tap to set goal"
+            },
+            expanded = expandedSection == SettingsSection.TARGET,
+            onToggleExpand = { toggleSection(SettingsSection.TARGET) },
+            trailing = {
+                GlassToggleSwitch(
+                    checked = isTargetEnabled,
+                    accentColor = colors.accent,
+                    onCheckedChange = { enable ->
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                        onToggleTarget(enable)
                     }
+                )
+            }
+        ) {
+            DurationPresetRow(
+                presetsMinutes = DailyTargetPresets,
+                selectedMinutes = savedTargetMinutes,
+                accentColor = colors.accent,
+                onSelect = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    onSelectTargetPreset(it)
                 }
             )
-
-            AnimatedVisibility(
-                visible = showTarget,
-                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
-                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(top = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(1.dp)
-                            .background(Color(0x22FFFFFF))
-                    )
-                    DurationPresetRow(
-                        presetsMinutes = DailyTargetPresets,
-                        selectedMinutes = savedTargetMinutes,
-                        accentColor = colors.accent,
-                        onSelect = {
-                            focusManager.clearFocus()
-                            keyboardController?.hide()
-                            onSelectTargetPreset(it)
-                        }
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        GlassPillInput(
-                            value = targetHoursInput,
-                            unit = "hr",
-                            maxDigits = 2,
-                            onValueChange = onTargetHoursChange,
-                            onDone = onTargetDone,
-                            accentColor = colors.accent,
-                            modifier = Modifier.weight(1f)
-                        )
-                        GlassPillInput(
-                            value = targetMinutesInput,
-                            unit = "min",
-                            maxDigits = 3,
-                            onValueChange = onTargetMinutesChange,
-                            onDone = onTargetDone,
-                            accentColor = colors.accent,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
+                GlassPillInput(
+                    value = targetHoursInput,
+                    unit = "hr",
+                    maxDigits = 2,
+                    onValueChange = onTargetHoursChange,
+                    onDone = onTargetDone,
+                    accentColor = colors.accent,
+                    modifier = Modifier.weight(1f)
+                )
+                GlassPillInput(
+                    value = targetMinutesInput,
+                    unit = "min",
+                    maxDigits = 3,
+                    onValueChange = onTargetMinutesChange,
+                    onDone = onTargetDone,
+                    accentColor = colors.accent,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlass(DockShape)
-                .padding(horizontal = 16.dp, vertical = 14.dp)
-        ) {
-            GlassSettingRow(
-                title = "Display Style",
-                subtitle = "${activeFace.name} · ${activeFace.subtitle}",
-                trailing = {
-                    Text(
-                        text = if (showStyles) "Hide" else "Change",
-                        color = colors.secondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                },
-                onClick = {
-                    showStyles = !showStyles
-                    if (showStyles) {
-                        showReminder = false
-                        showTarget = false
-                        showThemes = false
-                        showPastHistory = false
-                    }
-                }
-            )
-
-            AnimatedVisibility(
-                visible = showStyles,
-                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
-                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
-            ) {
-                Column(
-                    modifier = Modifier.padding(top = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(1.dp)
-                            .background(Color(0x22FFFFFF))
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    DialStyleOptions.forEachIndexed { index, option ->
-                        GlassOptionRow(
-                            title = option.name,
-                            subtitle = option.subtitle,
-                            isSelected = index == safeFaceIndex,
-                            selectedBorderBrush = Brush.horizontalGradient(
-                                listOf(colors.buttonStart, colors.secondary)
-                            ),
-                            activeLabelColor = colors.secondary,
-                            onClick = { onSelectFace(index) }
-                        )
-                    }
-                }
+        ExpandableSettingsCard(
+            title = "Display Style",
+            subtitle = "${activeFace.name} · ${activeFace.subtitle}",
+            expanded = expandedSection == SettingsSection.STYLES,
+            onToggleExpand = { toggleSection(SettingsSection.STYLES) },
+            trailing = {
+                Text(
+                    text = if (expandedSection == SettingsSection.STYLES) "Hide" else "Change",
+                    color = colors.secondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                )
             }
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlass(DockShape)
-                .padding(horizontal = 16.dp, vertical = 14.dp)
         ) {
-            GlassSettingRow(
-                title = "Color Theme",
-                subtitle = "${activePreset.name} · ${activePreset.pairLabel}",
-                trailing = {
-                    GradientSwatchPill(
-                        colors = listOf(
-                            activePreset.bgTopLeft,
-                            activePreset.orbTopRight,
-                            activePreset.bgMid,
-                            activePreset.bgBottomRight
-                        )
-                    )
-                },
-                onClick = {
-                    showThemes = !showThemes
-                    if (showThemes) {
-                        showReminder = false
-                        showTarget = false
-                        showStyles = false
-                        showPastHistory = false
-                    }
-                }
-            )
-
-            AnimatedVisibility(
-                visible = showThemes,
-                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
-                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
-            ) {
-                Column(
-                    modifier = Modifier.padding(top = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(1.dp)
-                            .background(Color(0x22FFFFFF))
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    MeshPresets.forEachIndexed { index, theme ->
-                        GlassOptionRow(
-                            title = theme.name,
-                            subtitle = theme.pairLabel,
-                            isSelected = index == safePresetIndex,
-                            selectedBorderBrush = Brush.horizontalGradient(
-                                listOf(theme.buttonStart, theme.secondary)
-                            ),
-                            activeLabelColor = theme.secondary,
-                            leading = {
-                                GradientSwatchPill(
-                                    colors = listOf(
-                                        theme.bgTopLeft,
-                                        theme.orbTopRight,
-                                        theme.bgMid,
-                                        theme.bgBottomRight
-                                    )
-                                )
-                            },
-                            onClick = { onSelectTheme(index) }
-                        )
-                    }
-                }
-            }
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlass(DockShape)
-                .padding(horizontal = 16.dp, vertical = 14.dp)
-        ) {
-            GlassSettingRow(
-                title = "Past History",
-                subtitle = if (savedPastDates.isEmpty()) {
-                    "View any past day's sessions & stats"
-                } else {
-                    "${savedPastDates.size} saved ${if (savedPastDates.size == 1) "day" else "days"} · Pick a date"
-                },
-                trailing = {
-                    Text(
-                        text = if (showPastHistory) "Hide" else "Browse",
-                        color = colors.secondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                },
-                onClick = {
-                    showPastHistory = !showPastHistory
-                    if (showPastHistory) {
-                        showReminder = false
-                        showTarget = false
-                        showStyles = false
-                        showThemes = false
-                    }
-                }
-            )
-
-            AnimatedVisibility(
-                visible = showPastHistory,
-                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
-                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
-            ) {
-                Column(
-                    modifier = Modifier.padding(top = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(1.dp)
-                            .background(Color(0x22FFFFFF))
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                DialStyleOptions.forEachIndexed { index, option ->
                     GlassOptionRow(
-                        title = "Yesterday",
-                        subtitle = yesterday.format(PastDayRowFormatter),
+                        title = option.name,
+                        subtitle = option.subtitle,
+                        isSelected = index == safeFaceIndex,
+                        selectedBorderBrush = Brush.horizontalGradient(
+                            listOf(colors.buttonStart, colors.secondary)
+                        ),
+                        activeLabelColor = colors.secondary,
+                        onClick = { onSelectFace(index) }
+                    )
+                }
+            }
+        }
+
+        ExpandableSettingsCard(
+            title = "Color Theme",
+            subtitle = "${activePreset.name} · ${activePreset.pairLabel}",
+            expanded = expandedSection == SettingsSection.THEMES,
+            onToggleExpand = { toggleSection(SettingsSection.THEMES) },
+            trailing = {
+                GradientSwatchPill(
+                    colors = listOf(
+                        activePreset.bgTopLeft,
+                        activePreset.orbTopRight,
+                        activePreset.bgMid,
+                        activePreset.bgBottomRight
+                    )
+                )
+            }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MeshPresets.forEachIndexed { index, theme ->
+                    GlassOptionRow(
+                        title = theme.name,
+                        subtitle = theme.pairLabel,
+                        isSelected = index == safePresetIndex,
+                        selectedBorderBrush = Brush.horizontalGradient(
+                            listOf(theme.buttonStart, theme.secondary)
+                        ),
+                        activeLabelColor = theme.secondary,
+                        leading = {
+                            GradientSwatchPill(
+                                colors = listOf(
+                                    theme.bgTopLeft,
+                                    theme.orbTopRight,
+                                    theme.bgMid,
+                                    theme.bgBottomRight
+                                )
+                            )
+                        },
+                        onClick = { onSelectTheme(index) }
+                    )
+                }
+            }
+        }
+
+        ExpandableSettingsCard(
+            title = "Past History",
+            subtitle = if (savedPastDates.isEmpty()) {
+                "View any past day's sessions & stats"
+            } else {
+                "${savedPastDates.size} saved ${if (savedPastDates.size == 1) "day" else "days"} · Pick a date"
+            },
+            expanded = expandedSection == SettingsSection.HISTORY,
+            onToggleExpand = { toggleSection(SettingsSection.HISTORY) },
+            trailing = {
+                Text(
+                    text = if (expandedSection == SettingsSection.HISTORY) "Hide" else "Browse",
+                    color = colors.secondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassOptionRow(
+                    title = "Yesterday",
+                    subtitle = yesterday.format(PastDayRowFormatter),
+                    isSelected = false,
+                    selectedBorderBrush = Brush.horizontalGradient(
+                        listOf(colors.buttonStart, colors.secondary)
+                    ),
+                    activeLabelColor = colors.secondary,
+                    onClick = {
+                        expandedSection = null
+                        onSelectPastDate(yesterday)
+                    }
+                )
+
+                recentSavedDates.forEach { savedDate ->
+                    GlassOptionRow(
+                        title = savedDate.format(PastDayRowFormatter),
+                        subtitle = "Saved on device",
                         isSelected = false,
                         selectedBorderBrush = Brush.horizontalGradient(
                             listOf(colors.buttonStart, colors.secondary)
                         ),
                         activeLabelColor = colors.secondary,
                         onClick = {
-                            showPastHistory = false
-                            onSelectPastDate(yesterday)
+                            expandedSection = null
+                            onSelectPastDate(savedDate)
                         }
                     )
+                }
 
-                    recentSavedDates.forEach { savedDate ->
-                        GlassOptionRow(
-                            title = savedDate.format(PastDayRowFormatter),
-                            subtitle = "Saved on device",
-                            isSelected = false,
-                            selectedBorderBrush = Brush.horizontalGradient(
-                                listOf(colors.buttonStart, colors.secondary)
-                            ),
-                            activeLabelColor = colors.secondary,
-                            onClick = {
-                                showPastHistory = false
-                                onSelectPastDate(savedDate)
-                            }
-                        )
-                    }
-
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp)
-                            .clip(CircleShape)
-                            .background(Brush.horizontalGradient(listOf(colors.buttonStart, colors.buttonEnd)))
-                            .border(0.9.dp, ButtonSpecularBrush, CircleShape)
-                            .clickable { showDatePicker = true }
-                            .padding(horizontal = 18.dp, vertical = 11.dp)
-                    ) {
-                        Text(
-                            text = "Choose date from calendar",
-                            color = colors.onButton,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                        .clip(CircleShape)
+                        .background(Brush.horizontalGradient(listOf(colors.buttonStart, colors.buttonEnd)))
+                        .border(0.9.dp, ButtonSpecularBrush, CircleShape)
+                        .clickable {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            showDatePicker = true
+                        }
+                        .padding(horizontal = 18.dp, vertical = 11.dp)
+                ) {
+                    Text(
+                        text = "Choose date from calendar",
+                        color = colors.onButton,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }
@@ -1065,25 +998,68 @@ internal fun SettingsTabContent(
 
     if (showDatePicker) {
         PastDatePickerDialog(
+            today = today,
             colors = colors,
             onDismiss = { showDatePicker = false },
             onDatePicked = { picked ->
                 showDatePicker = false
-                showPastHistory = false
+                expandedSection = null
                 onSelectPastDate(picked)
             }
         )
     }
 }
 
+@Composable
+private fun ExpandableSettingsCard(
+    title: String,
+    subtitle: String,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    trailing: @Composable () -> Unit,
+    content: @Composable () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .liquidGlass(DockShape)
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+    ) {
+        GlassSettingRow(
+            title = title,
+            subtitle = subtitle,
+            trailing = trailing,
+            onClick = onToggleExpand
+        )
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+            exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+        ) {
+            Column(
+                modifier = Modifier.padding(top = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(Color(0x22FFFFFF))
+                )
+                content()
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PastDatePickerDialog(
+    today: LocalDate,
     colors: AnimatedThemeColors,
     onDismiss: () -> Unit,
     onDatePicked: (LocalDate) -> Unit
 ) {
-    val today = remember { LocalDate.now() }
     val yesterdayUtcMillis = remember(today) {
         today.minusDays(1)
             .atStartOfDay(ZoneOffset.UTC)
@@ -1108,6 +1084,12 @@ private fun PastDatePickerDialog(
         yearRange = (today.year - 5)..today.year,
         selectableDates = pastDatesOnly
     )
+    val selectedMillis = datePickerState.selectedDateMillis
+    val isValidSelection = selectedMillis != null && Instant.ofEpochMilli(selectedMillis)
+        .atZone(ZoneOffset.UTC)
+        .toLocalDate()
+        .isBefore(today)
+
     val pickerBg = Color(0xFF0E1726)
     val pickerColors = DatePickerDefaults.colors(
         containerColor = pickerBg,
@@ -1135,6 +1117,7 @@ private fun PastDatePickerDialog(
         colors = DatePickerDefaults.colors(containerColor = pickerBg),
         confirmButton = {
             TextButton(
+                enabled = isValidSelection,
                 onClick = {
                     val millis = datePickerState.selectedDateMillis ?: return@TextButton
                     val picked = Instant.ofEpochMilli(millis)
@@ -1147,7 +1130,7 @@ private fun PastDatePickerDialog(
             ) {
                 Text(
                     text = "View",
-                    color = colors.secondary,
+                    color = if (isValidSelection) colors.secondary else TextMuted.copy(alpha = 0.4f),
                     fontWeight = FontWeight.SemiBold
                 )
             }
@@ -1293,25 +1276,11 @@ internal fun PastDayHistoryDialog(
                         val mergedSessions = remember(record.intervals) {
                             mergeCloseIntervals(record.intervals)
                         }
-                        val insights = remember(record.intervals) {
-                            computePickupInsights(record.intervals)
+                        val sessionStats = remember(mergedSessions, record.totalMinutes) {
+                            computeSessionStats(mergedSessions, record.totalMinutes)
                         }
-                        val longestSessionMin = remember(mergedSessions, record.totalMinutes) {
-                            val maxFromSessions = mergedSessions.maxOfOrNull {
-                                (it.endMinuteOfDay - it.startMinuteOfDay).toInt().coerceAtLeast(0)
-                            } ?: 0
-                            maxFromSessions.coerceIn(0, record.totalMinutes.toInt().coerceAtLeast(0))
-                        }
-                        val averageSessionMin = remember(mergedSessions) {
-                            val realSessions = mergedSessions.filter {
-                                (it.endMinuteOfDay - it.startMinuteOfDay) >= 1f
-                            }
-                            if (realSessions.isEmpty()) 0L
-                            else realSessions
-                                .map { (it.endMinuteOfDay - it.startMinuteOfDay) }
-                                .average()
-                                .roundToInt()
-                                .toLong()
+                        val insights = remember(mergedSessions) {
+                            computePickupInsights(record.intervals, preMerged = mergedSessions)
                         }
 
                         Text(
@@ -1320,81 +1289,28 @@ internal fun PastDayHistoryDialog(
                             fontSize = 13.sp
                         )
 
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
-                                StatPill(
-                                    label = "Total Time",
-                                    value = formatDurationApp(record.totalMinutes),
-                                    dotColor = colors.secondary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                StatPill(
-                                    label = "Longest",
-                                    value = formatDurationApp(longestSessionMin.toLong()),
-                                    dotColor = colors.accent,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
-                                StatPill(
-                                    label = "Avg Session",
-                                    value = formatDurationApp(averageSessionMin),
-                                    dotColor = Color(0xE6FFFFFF),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                StatPill(
-                                    label = "Reminders",
-                                    value = "${record.reminderCount} ${if (record.reminderCount == 1) "time" else "times"}",
-                                    dotColor = colors.secondary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
+                        SummaryStatGrid(
+                            totalMinutes = record.totalMinutes,
+                            longestMinutes = sessionStats.longestMinutes,
+                            averageMinutes = sessionStats.averageMinutes,
+                            reminderCount = record.reminderCount,
+                            colors = colors
+                        )
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .liquidGlass(CircleShape)
-                                .padding(4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            listOf("Sessions", "Insights").forEachIndexed { idx, label ->
-                                val isSelected = selectedSection == idx
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (isSelected) colors.accent.copy(alpha = 0.24f) else Color.Transparent
-                                        )
-                                        .border(
-                                            width = 0.8.dp,
-                                            color = if (isSelected) colors.accent.copy(alpha = 0.50f) else Color.Transparent,
-                                            shape = CircleShape
-                                        )
-                                        .clickable(
-                                            interactionSource = remember { MutableInteractionSource() },
-                                            indication = null
-                                        ) { selectedSection = idx }
-                                        .padding(vertical = 9.dp)
-                                ) {
-                                    Text(
-                                        text = label,
-                                        color = if (isSelected) TextPrimary else TextMuted,
-                                        fontSize = 13.sp,
-                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
-                                    )
-                                }
-                            }
-                        }
+                        GlassSegmentedToggle(
+                            options = listOf("Sessions", "Insights"),
+                            selectedIndex = selectedSection,
+                            accentColor = colors.accent,
+                            onSelect = { selectedSection = it }
+                        )
 
                         if (selectedSection == 0) {
                             HistoryTabContent(
                                 intervals = record.intervals,
                                 accentColor = colors.accent,
                                 emptyMessage = "No sessions recorded for this day.",
-                                modifier = Modifier.weight(1f, fill = false)
+                                modifier = Modifier.weight(1f, fill = false),
+                                preMerged = mergedSessions
                             )
                         } else {
                             Column(

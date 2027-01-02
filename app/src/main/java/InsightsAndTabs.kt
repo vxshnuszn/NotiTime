@@ -85,17 +85,23 @@ data class ReminderResponseStats(
 private const val LOCK_WINDOW_MIN = 2f
 private const val MIN_BREAK_MIN = 5f
 
+private val InsightBarFracs = floatArrayOf(0.40f, 0.74f, 0.54f)
+private val HistoryRowFracs = floatArrayOf(0.25f, 0.50f, 0.75f)
+private val BucketTileShape = RoundedCornerShape(16.dp)
+private val DividerColor = Color(0x22FFFFFF)
+
 fun computeReminderResponseStats(
     reminderTimes: List<Float>,
     rawIntervals: List<UsageInterval>,
     nowMinuteOfDay: Float?,
-    hasActiveSession: Boolean
+    hasActiveSession: Boolean,
+    preMerged: List<UsageInterval>? = null
 ): ReminderResponseStats {
-    if (reminderTimes.isEmpty() || rawIntervals.isEmpty()) {
+    if (reminderTimes.isEmpty() || (rawIntervals.isEmpty() && preMerged.isNullOrEmpty())) {
         return ReminderResponseStats(0, 0, 0, null, null)
     }
 
-    val merged = mergeCloseIntervals(rawIntervals)
+    val merged = preMerged ?: mergeCloseIntervals(rawIntervals)
     if (merged.isEmpty()) {
         return ReminderResponseStats(0, 0, 0, null, null)
     }
@@ -161,8 +167,11 @@ fun computeReminderResponseStats(
     )
 }
 
-fun computePickupInsights(rawIntervals: List<UsageInterval>): PickupInsights {
-    val merged = mergeCloseIntervals(rawIntervals)
+fun computePickupInsights(
+    rawIntervals: List<UsageInterval>,
+    preMerged: List<UsageInterval>? = null
+): PickupInsights {
+    val merged = preMerged ?: mergeCloseIntervals(rawIntervals)
     val pickupsPerHour = IntArray(24)
 
     var lt1 = 0
@@ -221,11 +230,6 @@ fun computePickupInsights(rawIntervals: List<UsageInterval>): PickupInsights {
     )
 }
 
-private val TabPillShape = RoundedCornerShape(999.dp)
-private val InsightRowShape = RoundedCornerShape(999.dp)
-private val BucketTileShape = RoundedCornerShape(16.dp)
-private val DividerColor = Color(0x22FFFFFF)
-
 @Composable
 fun FloatingBottomTabBar(
     selectedTab: AppTab,
@@ -242,7 +246,7 @@ fun FloatingBottomTabBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .liquidGlass(TabPillShape)
+                .liquidGlass(CircleShape)
                 .padding(6.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -270,9 +274,9 @@ fun FloatingBottomTabBar(
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .clip(TabPillShape)
+                        .clip(CircleShape)
                         .background(bgColor)
-                        .border(0.8.dp, borderColor, TabPillShape)
+                        .border(0.8.dp, borderColor, CircleShape)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -341,13 +345,16 @@ private fun TabIcon(
                 val barW = w * 0.19f
                 val cr = CornerRadius(barW / 2f, barW / 2f)
                 val bottom = h * 0.86f
-                val heights = listOf(0.40f, 0.74f, 0.54f)
-                val xs = listOf(w * 0.14f, (w - barW) / 2f, w * 0.86f - barW)
-                heights.forEachIndexed { idx, frac ->
-                    val bh = h * frac
+                for (i in InsightBarFracs.indices) {
+                    val x = when (i) {
+                        0 -> w * 0.14f
+                        1 -> (w - barW) / 2f
+                        else -> w * 0.86f - barW
+                    }
+                    val bh = h * InsightBarFracs[i]
                     drawRoundRect(
                         color = color,
-                        topLeft = Offset(xs[idx], bottom - bh),
+                        topLeft = Offset(x, bottom - bh),
                         size = Size(barW, bh),
                         cornerRadius = cr
                     )
@@ -355,11 +362,12 @@ private fun TabIcon(
             }
 
             AppTab.HISTORY -> {
-                val rows = listOf(h * 0.25f, h * 0.50f, h * 0.75f)
-                rows.forEach { y ->
+                val dotR = 1.5.dp.toPx()
+                for (frac in HistoryRowFracs) {
+                    val y = h * frac
                     drawCircle(
                         color = color,
-                        radius = 1.5.dp.toPx(),
+                        radius = dotR,
                         center = Offset(w * 0.18f, y)
                     )
                     drawLine(
@@ -467,7 +475,7 @@ private fun InsightStatPill(
 ) {
     Row(
         modifier = modifier
-            .liquidGlass(InsightRowShape)
+            .liquidGlass(CircleShape)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -601,7 +609,7 @@ private fun PickupsPerHourCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            listOf("00", "06", "12", "18", "24").forEach { hour ->
+            HourAxisLabels.forEach { hour ->
                 Text(
                     text = hour,
                     color = TextMuted.copy(alpha = 0.72f),
@@ -766,10 +774,11 @@ fun HistoryTabContent(
     intervals: List<UsageInterval>,
     accentColor: Color,
     modifier: Modifier = Modifier,
-    emptyMessage: String = "No sessions recorded today yet."
+    emptyMessage: String = "No sessions recorded today yet.",
+    preMerged: List<UsageInterval>? = null
 ) {
-    val sessions = remember(intervals) {
-        mergeCloseIntervals(intervals).sortedByDescending { it.startMinuteOfDay }
+    val sessions = remember(intervals, preMerged) {
+        (preMerged ?: mergeCloseIntervals(intervals)).sortedByDescending { it.startMinuteOfDay }
     }
 
     if (sessions.isEmpty()) {
@@ -800,7 +809,7 @@ fun HistoryTabContent(
         ) {
             itemsIndexed(
                 items = sessions,
-                key = { index, iv -> "${index}_${iv.startMinuteOfDay}_${iv.endMinuteOfDay}" }
+                key = { _, iv -> "${iv.startMinuteOfDay}_${iv.endMinuteOfDay}" }
             ) { index, iv ->
                 val durationMin = (iv.endMinuteOfDay - iv.startMinuteOfDay).coerceAtLeast(0f)
                 val durationLabel = if (durationMin < 1f) {

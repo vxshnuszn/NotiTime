@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,6 +52,7 @@ private const val MORNING_CHECK_HOUR = 5
 
 private val STREAK_MILESTONES = listOf(3, 7, 14, 30, 60, 100)
 private val NO_LONG_MILESTONES = listOf(5, 10, 14, 21, 30, 60)
+private val HeatmapDayLabels = listOf("M", "", "W", "", "F", "", "S")
 
 private val HeatmapSpanFormatter = DateTimeFormatter.ofPattern("MMM d")
 private val OverTargetSoft = Color(0x66FF8A80)
@@ -84,13 +84,8 @@ fun hasTrackedDayData(record: DailyRecord?): Boolean =
 fun effectiveTargetMinutes(record: DailyRecord, fallbackTargetMinutes: Long): Long =
     if (record.targetMinutes > 0L) record.targetMinutes else fallbackTargetMinutes
 
-private fun longestMergedSessionMinutes(record: DailyRecord): Int {
-    val merged = mergeCloseIntervals(record.intervals)
-    val maxLen = merged.maxOfOrNull {
-        (it.endMinuteOfDay - it.startMinuteOfDay).toInt().coerceAtLeast(0)
-    } ?: 0
-    return maxLen.coerceIn(0, record.totalMinutes.toInt().coerceAtLeast(0))
-}
+private fun longestMergedSessionMinutes(record: DailyRecord): Int =
+    computeSessionStats(mergeCloseIntervals(record.intervals), record.totalMinutes).longestMinutes
 
 fun computeTrendsSummary(
     recordsByDate: Map<LocalDate, DailyRecord>,
@@ -212,7 +207,7 @@ object MilestoneChecker {
     }
 
     fun maybeCheckMorningMilestones(appContext: Context, today: LocalDate = LocalDate.now()) {
-        if (LocalTime.now().hour < MORNING_CHECK_HOUR) return
+        if (LocalDate.now() != today || LocalTime.now().hour < MORNING_CHECK_HOUR) return
         val isInteractive = appContext.getSystemService(PowerManager::class.java)?.isInteractive == true
         val isUnlocked = appContext.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
         if (!isInteractive || !isUnlocked) return
@@ -241,8 +236,11 @@ object MilestoneChecker {
             if (isTargetEnabled) {
                 val lastStreak = prefs.getInt(NotiTimePrefs.KEY_LAST_STREAK_MILESTONE, 0)
                 val hitStreak = STREAK_MILESTONES.lastOrNull { it <= summary.underTargetStreak }
-                if (hitStreak == null) {
-                    if (lastStreak != 0) editor.putInt(NotiTimePrefs.KEY_LAST_STREAK_MILESTONE, 0)
+                if (hitStreak == null || hitStreak < lastStreak) {
+                    val resetTo = hitStreak ?: 0
+                    if (lastStreak != resetTo) {
+                        editor.putInt(NotiTimePrefs.KEY_LAST_STREAK_MILESTONE, resetTo)
+                    }
                 } else if (hitStreak > lastStreak) {
                     editor.putInt(NotiTimePrefs.KEY_LAST_STREAK_MILESTONE, hitStreak)
                     nm?.notify(
@@ -259,8 +257,11 @@ object MilestoneChecker {
             // 2. Consecutive days without a session > 30 min
             val lastNoLong = prefs.getInt(NotiTimePrefs.KEY_LAST_NO_LONG_MILESTONE, 0)
             val hitNoLong = NO_LONG_MILESTONES.lastOrNull { it <= summary.noLongSessionStreak }
-            if (hitNoLong == null) {
-                if (lastNoLong != 0) editor.putInt(NotiTimePrefs.KEY_LAST_NO_LONG_MILESTONE, 0)
+            if (hitNoLong == null || hitNoLong < lastNoLong) {
+                val resetTo = hitNoLong ?: 0
+                if (lastNoLong != resetTo) {
+                    editor.putInt(NotiTimePrefs.KEY_LAST_NO_LONG_MILESTONE, resetTo)
+                }
             } else if (hitNoLong > lastNoLong) {
                 editor.putInt(NotiTimePrefs.KEY_LAST_NO_LONG_MILESTONE, hitNoLong)
                 nm?.notify(
@@ -427,7 +428,6 @@ fun TrendsTabContent(
 
         WeeklyPickupsCard(
             weekly = summary.weeklyPickups,
-            accentColor = accentColor,
             secondaryColor = secondaryColor
         )
     }
@@ -443,7 +443,7 @@ private fun StreakPill(
 ) {
     Row(
         modifier = modifier
-            .liquidGlass(RoundedCornerShape(999.dp))
+            .liquidGlass(CircleShape)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -495,7 +495,6 @@ private fun StreakHeatmapCard(
     val spanLabel = remember(gridStartMonday, today) {
         "${gridStartMonday.format(HeatmapSpanFormatter)} – ${today.format(HeatmapSpanFormatter)}"
     }
-    val dayLabels = remember { listOf("M", "", "W", "", "F", "", "S") }
 
     Column(
         modifier = Modifier
@@ -539,7 +538,7 @@ private fun StreakHeatmapCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = dayLabels[row],
+                        text = HeatmapDayLabels[row],
                         color = TextMuted.copy(alpha = 0.62f),
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Medium,
@@ -665,7 +664,6 @@ private fun LegendSwatch(
 @Composable
 private fun WeeklyPickupsCard(
     weekly: WeeklyPickupComparison?,
-    accentColor: Color,
     secondaryColor: Color
 ) {
     Column(

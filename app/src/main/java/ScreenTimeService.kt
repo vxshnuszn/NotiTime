@@ -20,15 +20,20 @@ import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import java.time.LocalDate
-import java.time.LocalTime
+import java.time.LocalDateTime
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
 class ScreenTimeService : Service() {
 
+    private data class UsageSnapshot(
+        val capturedAt: LocalDateTime,
+        val data: TodayUsageData,
+        val sessionMinutes: Long
+    )
+
     private val silentChannelId = "notitime_live_v3"
     private val alertChannelId = "notitime_alert_v2"
-    private val liveNotifId = 1
     private val alertNotifId = 2
 
     private var alertIntervalMinutes = NotiTimePrefs.DEFAULT_INTERVAL_MINUTES
@@ -48,13 +53,14 @@ class ScreenTimeService : Service() {
     @Volatile
     private var isQueryInFlight = false
 
+    @Volatile
+    private var needsAnotherRefresh = false
+
     private val prefs by lazy { getSharedPreferences(NotiTimePrefs.NAME, Context.MODE_PRIVATE) }
     private val updateTimer = Handler(Looper.getMainLooper())
     private val bgExecutor = Executors.newSingleThreadExecutor()
 
-    private val refreshTask = Runnable {
-        updateNotification()
-    }
+    private val refreshTask = Runnable { updateNotification() }
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -76,25 +82,17 @@ class ScreenTimeService : Service() {
         notifManager?.deleteNotificationChannel("notitime_live_v2")
         notifManager?.deleteNotificationChannel("notitime_alert")
         notifManager?.createNotificationChannel(
-            NotificationChannel(
-                silentChannelId,
-                "Live Screen Time",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                setShowBadge(false)
-            }
+            NotificationChannel(silentChannelId, "Live Screen Time", NotificationManager.IMPORTANCE_LOW)
+                .apply { setShowBadge(false) }
         )
         notifManager?.createNotificationChannel(
-            NotificationChannel(
-                alertChannelId,
-                "Interval Alerts",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Alerts when screen time crosses your reminder interval"
-                enableVibration(true)
-                enableLights(true)
-                setShowBadge(true)
-            }
+            NotificationChannel(alertChannelId, "Interval Alerts", NotificationManager.IMPORTANCE_HIGH)
+                .apply {
+                    description = "Alerts when screen time crosses your reminder interval"
+                    enableVibration(true)
+                    enableLights(true)
+                    setShowBadge(true)
+                }
         )
         MilestoneChecker.ensureChannel(applicationContext)
 
@@ -109,36 +107,19 @@ class ScreenTimeService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val isRepost = intent?.action == ACTION_REPOST_LIVE
         val isTrackingEnabled = prefs.getBoolean(NotiTimePrefs.KEY_IS_TRACKING, false)
-        val isInteractive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        val today = LocalDate.now().toString()
+        val passedMinutes = intent?.getLongExtra(EXTRA_INITIAL_MINUTES, -1L) ?: -1L
+        val hasAccess = hasUsageAccess(this)
 
-        if (isRepost && (isRunning || !isTrackingEnabled)) {
-            val today = LocalDate.now().toString()
-            val isSameDay = prefs.getString(NotiTimePrefs.KEY_LAST_USED_DATE, null) == today
-            val cached = if (isSameDay) {
-                prefs.getLong(NotiTimePrefs.KEY_LAST_USED_MINUTES, 0L).coerceAtLeast(0L)
-            } else {
-                0L
-            }
-            val cachedSession = if (isSameDay && isInteractive) {
-                prefs.getLong(KEY_LAST_SESSION_MINUTES, -1L)
-            } else {
-                -1L
-            }
-            val reminders = getTodayReminderCount(today)
-            val hasAccess = hasUsageAccess(this)
-            val notif = if (hasAccess) {
-                buildNotif(cached, reminders, cachedSession, isAlert = false)
-            } else {
-                buildPermissionMissingNotif()
-            }
-            promoteToForeground(notif)
-            if (!isRunning) {
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            lastShownMinutes = if (hasAccess) cached else -1L
-            lastShownReminders = if (hasAccess) reminders else -1
-            lastShownSessionMinutes = if (hasAccess) cachedSession else -2L
+        promoteInitialForeground(today, passedMinutes, hasAccess)
+
+        if (!isTrackingEnabled) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (isRepost && isRunning) {
             return START_STICKY
         }
 
@@ -150,42 +131,7 @@ class ScreenTimeService : Service() {
             ?: savedInterval
         alertIntervalMinutes = NotiTimePrefs.clampInterval(chosenInterval)
         hasSeededAlertBlock = false
-
-        val today = LocalDate.now().toString()
         lastAlertDate = today
-        val isSameDay = prefs.getString(NotiTimePrefs.KEY_LAST_USED_DATE, null) == today
-        val passedMinutes = intent?.getLongExtra("initial_minutes", -1L) ?: -1L
-        val cachedMinutes = if (passedMinutes >= 0L) {
-            passedMinutes
-        } else if (isSameDay) {
-            prefs.getLong(NotiTimePrefs.KEY_LAST_USED_MINUTES, 0L).coerceAtLeast(0L)
-        } else {
-            0L
-        }
-        val cachedSession = if (isSameDay && isInteractive) {
-            prefs.getLong(KEY_LAST_SESSION_MINUTES, -1L)
-        } else {
-            -1L
-        }
-
-        val initialReminders = getTodayReminderCount(today)
-        val hasAccess = hasUsageAccess(this)
-        val initialNotif = if (hasAccess) {
-            buildNotif(cachedMinutes, initialReminders, cachedSession, isAlert = false)
-        } else {
-            buildPermissionMissingNotif()
-        }
-        promoteToForeground(initialNotif)
-
-        if (hasAccess) {
-            lastShownMinutes = cachedMinutes
-            lastShownReminders = initialReminders
-            lastShownSessionMinutes = cachedSession
-        } else {
-            lastShownMinutes = -1L
-            lastShownReminders = -1
-            lastShownSessionMinutes = -2L
-        }
 
         isServiceDestroyed = false
         isRunning = true
@@ -194,19 +140,45 @@ class ScreenTimeService : Service() {
         return START_STICKY
     }
 
-    private fun promoteToForeground(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(liveNotifId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+    private fun promoteInitialForeground(today: String, passedMinutes: Long, hasAccess: Boolean) {
+        val isInteractive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        val isSameDay = prefs.getString(NotiTimePrefs.KEY_LAST_USED_DATE, null) == today
+        val cachedMinutes = when {
+            passedMinutes >= 0L -> passedMinutes
+            isSameDay -> prefs.getLong(NotiTimePrefs.KEY_LAST_USED_MINUTES, 0L).coerceAtLeast(0L)
+            else -> 0L
+        }
+        val cachedSession = if (isSameDay && isInteractive) {
+            prefs.getLong(KEY_LAST_SESSION_MINUTES, -1L)
         } else {
-            startForeground(liveNotifId, notification)
+            -1L
+        }
+        val reminders = getTodayReminderCount(today)
+        val notif = if (hasAccess) {
+            buildNotif(cachedMinutes, reminders, cachedSession, isAlert = false)
+        } else {
+            buildPermissionMissingNotif()
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(LIVE_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(LIVE_NOTIF_ID, notif)
+        }
+
+        if (hasAccess) {
+            lastShownMinutes = cachedMinutes
+            lastShownReminders = reminders
+            lastShownSessionMinutes = cachedSession
+        } else {
+            lastShownMinutes = -1L
+            lastShownReminders = -1
+            lastShownSessionMinutes = -2L
         }
     }
 
-    private fun isTargetEnabled(): Boolean =
-        prefs.getBoolean(NotiTimePrefs.KEY_IS_TARGET_ENABLED, false)
-
     private fun getCurrentTargetMinutes(): Long =
-        if (isTargetEnabled()) {
+        if (prefs.getBoolean(NotiTimePrefs.KEY_IS_TARGET_ENABLED, false)) {
             NotiTimePrefs.clampTarget(
                 prefs.getLong(
                     NotiTimePrefs.KEY_DAILY_TARGET_MINUTES,
@@ -220,46 +192,45 @@ class ScreenTimeService : Service() {
     private fun nextRefreshDelayMs(usedMinutes: Long): Long {
         if (alertIntervalMinutes <= 0L || usedMinutes < 0L) return 60_000L
         val nextMilestone = ((usedMinutes / alertIntervalMinutes) + 1L) * alertIntervalMinutes
-        val minutesLeft = nextMilestone - usedMinutes
-        return if (minutesLeft <= 2L) 15_000L else 60_000L
+        return if (nextMilestone - usedMinutes <= 2L) 15_000L else 60_000L
     }
 
-    private fun scheduleNextRefresh(usedMinutes: Long) {
+    private fun scheduleRefresh(delayMs: Long) {
         updateTimer.removeCallbacks(refreshTask)
         val isInteractive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
         if (isInteractive && !isServiceDestroyed) {
-            updateTimer.postDelayed(refreshTask, nextRefreshDelayMs(usedMinutes))
+            updateTimer.postDelayed(refreshTask, delayMs)
         }
     }
 
-    private fun scheduleFallbackRefresh() {
-        updateTimer.removeCallbacks(refreshTask)
-        val isInteractive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
-        if (isInteractive && !isServiceDestroyed) {
-            updateTimer.postDelayed(refreshTask, 60_000L)
-        }
-    }
+    private fun scheduleFallbackRefresh() = scheduleRefresh(60_000L)
 
     private fun updateNotification() {
         if (isServiceDestroyed) return
         val appCtx = applicationContext
         if (!hasUsageAccess(appCtx)) {
+            needsAnotherRefresh = false
             showPermissionMissingNotif()
             return
         }
-
-        if (isQueryInFlight || bgExecutor.isShutdown) return
+        if (bgExecutor.isShutdown) return
+        if (isQueryInFlight) {
+            needsAnotherRefresh = true
+            return
+        }
         isQueryInFlight = true
+        needsAnotherRefresh = false
         try {
             bgExecutor.execute {
-                val result = try {
+                val snapshot = try {
                     if (hasUsageAccess(appCtx)) {
-                        val todayDate = LocalDate.now()
+                        val capturedAt = LocalDateTime.now()
+                        val todayDate = capturedAt.toLocalDate()
                         if (lastBackfilledDate != todayDate) {
                             lastBackfilledDate = todayDate
                             loadDayHistory(appCtx, todayDate.minusDays(1))
                         }
-                        val data = getTodayUsageData(appCtx)
+                        val data = getUsageDataForDate(appCtx, todayDate)
                         val remindersNow = getTodayReminderCount(todayDate.toString())
                         val currentTarget = getCurrentTargetMinutes()
                         if (data.totalMinutes > 0L || data.intervals.isNotEmpty() || remindersNow > 0) {
@@ -275,7 +246,7 @@ class ScreenTimeService : Service() {
                             )
                         }
                         MilestoneChecker.maybeCheckMorningMilestones(appCtx, todayDate)
-                        Triple(todayDate, data, computeCurrentSessionMinutes(data))
+                        UsageSnapshot(capturedAt, data, computeCurrentSessionMinutes(data))
                     } else {
                         null
                     }
@@ -285,11 +256,16 @@ class ScreenTimeService : Service() {
                 updateTimer.post {
                     if (isServiceDestroyed) return@post
                     val notifManager = getSystemService(NotificationManager::class.java) ?: return@post
-                    if (result == null) {
+                    if (snapshot == null) {
+                        needsAnotherRefresh = false
                         showPermissionMissingNotif()
                         return@post
                     }
-                    applyUsageUpdate(notifManager, result.first, result.second, result.third)
+                    applyUsageUpdate(notifManager, snapshot)
+                    if (needsAnotherRefresh && !isServiceDestroyed) {
+                        needsAnotherRefresh = false
+                        updateNotification()
+                    }
                 }
             }
         } catch (_: RejectedExecutionException) {
@@ -302,7 +278,7 @@ class ScreenTimeService : Service() {
         totalMinutes: Long,
         reminderCount: Int,
         intervals: List<UsageInterval>,
-        reminderTimes: List<Float> = emptyList(),
+        reminderTimes: List<Float>,
         targetMinutes: Long = getCurrentTargetMinutes()
     ) {
         if (bgExecutor.isShutdown) return
@@ -333,18 +309,16 @@ class ScreenTimeService : Service() {
         lastShownReminders = -1
         lastShownSessionMinutes = -2L
         getSystemService(NotificationManager::class.java)
-            ?.notify(liveNotifId, buildPermissionMissingNotif())
+            ?.notify(LIVE_NOTIF_ID, buildPermissionMissingNotif())
         scheduleFallbackRefresh()
     }
 
-    private fun applyUsageUpdate(
-        notifManager: NotificationManager,
-        todayDate: LocalDate,
-        data: TodayUsageData,
-        sessionMinutes: Long
-    ) {
+    private fun applyUsageUpdate(notifManager: NotificationManager, snapshot: UsageSnapshot) {
+        val data = snapshot.data
         val usedMinutes = data.totalMinutes
-        val today = todayDate.toString()
+        val sessionMinutes = snapshot.sessionMinutes
+        val snapDate = snapshot.capturedAt.toLocalDate()
+        val today = snapDate.toString()
         val prevUsedDate = prefs.getString(NotiTimePrefs.KEY_LAST_USED_DATE, null)
         val prevUsedMinutes = if (prevUsedDate == today) {
             prefs.getLong(NotiTimePrefs.KEY_LAST_USED_MINUTES, 0L).coerceAtLeast(0L)
@@ -371,7 +345,7 @@ class ScreenTimeService : Service() {
             hasSeededAlertBlock = true
             persistAlertState(today, lastAlertBlock)
             notifyLiveIfChanged(notifManager, usedMinutes, getTodayReminderCount(today), sessionMinutes)
-            scheduleNextRefresh(usedMinutes)
+            scheduleRefresh(nextRefreshDelayMs(usedMinutes))
             return
         }
 
@@ -385,7 +359,7 @@ class ScreenTimeService : Service() {
                 lastAlertBlock = maxOf(usedMinutes, prevUsedMinutes) / alertIntervalMinutes
                 persistAlertState(today, lastAlertBlock)
                 notifyLiveIfChanged(notifManager, usedMinutes, getTodayReminderCount(today), sessionMinutes)
-                scheduleNextRefresh(usedMinutes)
+                scheduleRefresh(nextRefreshDelayMs(usedMinutes))
                 return
             }
         }
@@ -395,7 +369,7 @@ class ScreenTimeService : Service() {
             val isUnlocked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
             if (!isInteractive || !isUnlocked) {
                 notifyLiveIfChanged(notifManager, usedMinutes, getTodayReminderCount(today), sessionMinutes)
-                scheduleNextRefresh(usedMinutes)
+                scheduleRefresh(nextRefreshDelayMs(usedMinutes))
                 return
             }
 
@@ -404,16 +378,17 @@ class ScreenTimeService : Service() {
             val milestoneMinutes = currentAlertBlock * alertIntervalMinutes
             val reminderCount = incrementTodayReminderCount(today)
 
-            val now = LocalTime.now()
-            val scoredTimes = listOf(
-                (now.hour * 60f + now.minute + now.second / 60f).coerceIn(0f, 1440f)
-            )
+            val qt = snapshot.capturedAt
+            val scoredMinute = data.intervals.maxOfOrNull { it.endMinuteOfDay }
+                ?.coerceIn(0f, 1440f)
+                ?: (qt.hour * 60f + qt.minute + qt.second / 60f).coerceIn(0f, 1440f)
+
             persistDayAsync(
-                date = todayDate,
+                date = snapDate,
                 totalMinutes = usedMinutes,
                 reminderCount = reminderCount,
                 intervals = data.intervals,
-                reminderTimes = scoredTimes
+                reminderTimes = listOf(scoredMinute)
             )
 
             notifyLiveIfChanged(notifManager, usedMinutes, reminderCount, sessionMinutes)
@@ -431,7 +406,7 @@ class ScreenTimeService : Service() {
             notifyLiveIfChanged(notifManager, usedMinutes, getTodayReminderCount(today), sessionMinutes)
         }
 
-        scheduleNextRefresh(usedMinutes)
+        scheduleRefresh(nextRefreshDelayMs(usedMinutes))
     }
 
     private fun persistAlertState(today: String, block: Long) {
@@ -456,15 +431,17 @@ class ScreenTimeService : Service() {
         lastShownReminders = reminderCount
         lastShownSessionMinutes = sessionMinutes
         notifManager.notify(
-            liveNotifId,
+            LIVE_NOTIF_ID,
             buildNotif(usedMinutes, reminderCount, sessionMinutes, isAlert = false)
         )
     }
 
-    private fun getTodayReminderCount(today: String): Int {
-        val savedDate = prefs.getString(NotiTimePrefs.KEY_REMINDER_DATE, null)
-        return if (savedDate == today) prefs.getInt(NotiTimePrefs.KEY_REMINDER_COUNT, 0) else 0
-    }
+    private fun getTodayReminderCount(today: String): Int =
+        if (prefs.getString(NotiTimePrefs.KEY_REMINDER_DATE, null) == today) {
+            prefs.getInt(NotiTimePrefs.KEY_REMINDER_COUNT, 0)
+        } else {
+            0
+        }
 
     private fun incrementTodayReminderCount(today: String): Int {
         val newCount = getTodayReminderCount(today) + 1
@@ -475,32 +452,24 @@ class ScreenTimeService : Service() {
         return newCount
     }
 
-    private fun openAppPendingIntent(): PendingIntent {
-        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+    private fun openAppPendingIntent(): PendingIntent = PendingIntent.getActivity(
+        this,
+        0,
+        Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        return PendingIntent.getActivity(
-            this,
-            0,
-            openAppIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-    }
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
 
-    private fun repostLiveIntent(): PendingIntent {
-        val intent = Intent(this, ScreenTimeService::class.java).apply {
-            action = ACTION_REPOST_LIVE
-        }
-        return PendingIntent.getForegroundService(
-            this,
-            99,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-    }
+    private fun repostLiveIntent(): PendingIntent = PendingIntent.getForegroundService(
+        this,
+        99,
+        Intent(this, ScreenTimeService::class.java).apply { action = ACTION_REPOST_LIVE },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
 
-    private fun buildPermissionMissingNotif(): Notification {
-        return NotificationCompat.Builder(this, silentChannelId)
+    private fun buildPermissionMissingNotif(): Notification =
+        NotificationCompat.Builder(this, silentChannelId)
             .setContentTitle("Usage access needed")
             .setContentText("Open NotiTime to re-enable Usage Access")
             .setSmallIcon(R.drawable.ic_notitime)
@@ -512,7 +481,6 @@ class ScreenTimeService : Service() {
             .setSilent(true)
             .setOnlyAlertOnce(true)
             .build()
-    }
 
     private fun buildNotif(
         usedMinutes: Long,
@@ -521,12 +489,10 @@ class ScreenTimeService : Service() {
         isAlert: Boolean,
         milestoneMinutes: Long = usedMinutes
     ): Notification {
-        val chosenChannel = if (isAlert) alertChannelId else silentChannelId
-        val durationText = formatDuration(usedMinutes)
         val titleText = if (isAlert) {
             "${formatDuration(milestoneMinutes)} reached"
         } else {
-            "Screen Time · $durationText"
+            "Screen Time · ${formatDuration(usedMinutes)}"
         }
         val contentText = if (isAlert) {
             if (sessionMinutes >= 0L) {
@@ -543,7 +509,7 @@ class ScreenTimeService : Service() {
             }
         }
 
-        return NotificationCompat.Builder(this, chosenChannel)
+        return NotificationCompat.Builder(this, if (isAlert) alertChannelId else silentChannelId)
             .setContentTitle(titleText)
             .setContentText(contentText)
             .setSmallIcon(R.drawable.ic_notitime)
@@ -570,15 +536,10 @@ class ScreenTimeService : Service() {
             hasUsageAccess(this) &&
             hasNotificationPermission(this)
         ) {
-            val interval = NotiTimePrefs.clampInterval(
-                prefs.getLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, NotiTimePrefs.DEFAULT_INTERVAL_MINUTES)
-            )
-            val restartIntent = Intent(applicationContext, ScreenTimeService::class.java)
-                .putExtra(NotiTimePrefs.KEY_INTERVAL_MINUTES, interval)
             val pi = PendingIntent.getForegroundService(
                 applicationContext,
                 100,
-                restartIntent,
+                Intent(applicationContext, ScreenTimeService::class.java),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             try {
@@ -611,6 +572,9 @@ class ScreenTimeService : Service() {
 
     companion object {
         const val ACTION_REPOST_LIVE = "com.example.notitime.REPOST_LIVE"
+        const val EXTRA_INITIAL_MINUTES = "initial_minutes"
+        const val LIVE_NOTIF_ID = 1
+
         private const val KEY_LAST_SESSION_MINUTES = "last_session_minutes"
         private const val KEY_LAST_ALERT_DATE = "last_alert_date"
         private const val KEY_LAST_ALERT_INTERVAL = "last_alert_interval"

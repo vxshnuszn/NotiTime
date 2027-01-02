@@ -1,6 +1,7 @@
 package com.example.notitime
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -22,28 +23,22 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -54,8 +49,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -67,19 +60,31 @@ import androidx.core.content.ContextCompat
 import com.example.notitime.ui.theme.NotiTimeTheme
 import kotlinx.coroutines.delay
 import java.time.LocalDate
-import java.time.LocalTime
+import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import kotlin.math.roundToInt
 
 private val DateHeaderFormatter = DateTimeFormatter.ofPattern("EEEE, d MMMM")
+private val InsightsSectionOptions = listOf("Today", "Trends")
 
 class MainActivity : ComponentActivity() {
 
-    private val prefs by lazy { getSharedPreferences(NotiTimePrefs.NAME, Context.MODE_PRIVATE) }
+    private data class DashboardSnapshot(
+        val date: LocalDate,
+        val usage: TodayUsageData,
+        val reminderCount: Int,
+        val reminderTimes: List<Float>,
+        val pastRecords: List<DailyRecord>?
+    )
 
-    private var isOnboardingDone by mutableStateOf(true)
+    private val prefs by lazy { getSharedPreferences(NotiTimePrefs.NAME, Context.MODE_PRIVATE) }
+    private val onboardingPrefs by lazy {
+        getSharedPreferences(NotiTimePrefs.ONBOARDING_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    private var isOnboardingDone by mutableStateOf(false)
     private var isUsageAllowed by mutableStateOf(false)
     private var isNotifAllowed by mutableStateOf(false)
     private var isBatteryUnrestricted by mutableStateOf(true)
@@ -99,7 +104,7 @@ class MainActivity : ComponentActivity() {
     private var greeting by mutableStateOf("")
     private var todayLabel by mutableStateOf("")
     private var currentTimeMinutes by mutableFloatStateOf(0f)
-    private var lastCheckedDate by mutableStateOf(LocalDate.now().toString())
+    private var todayDate by mutableStateOf(LocalDate.now())
 
     private var savedPastDates by mutableStateOf<List<LocalDate>>(emptyList())
     private var pastRecordsByDate by mutableStateOf(emptyMap<LocalDate, DailyRecord>())
@@ -121,9 +126,7 @@ class MainActivity : ComponentActivity() {
 
     private val liveClockTask = object : Runnable {
         override fun run() {
-            val today = LocalDate.now().toString()
-            if (today != lastCheckedDate) {
-                lastCheckedDate = today
+            if (LocalDate.now() != todayDate) {
                 refreshDashboardData()
             } else {
                 refreshClockLabels()
@@ -143,28 +146,18 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         isNotifAllowed = granted
-        if (granted) refreshDashboardData()
+        if (granted) {
+            refreshDashboardData()
+            if (isOnboardingDone && isTracking && isUsageAllowed && !ScreenTimeService.isRunning) {
+                startTrackingService(savedIntervalMinutes)
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val alreadyDone = prefs.getBoolean(NotiTimePrefs.KEY_ONBOARDING_DONE, false)
-        val alreadySeen = prefs.getBoolean(KEY_ONBOARDING_SEEN, false)
-        val wasOnboardingActive = savedInstanceState?.getBoolean(STATE_ONBOARDING_ACTIVE, false) ?: false
-
-        isOnboardingDone = when {
-            alreadyDone -> true
-            wasOnboardingActive -> false
-            alreadySeen -> {
-                prefs.edit().putBoolean(NotiTimePrefs.KEY_ONBOARDING_DONE, true).commit()
-                true
-            }
-            else -> {
-                prefs.edit().putBoolean(KEY_ONBOARDING_SEEN, true).commit()
-                false
-            }
-        }
+        isOnboardingDone = onboardingPrefs.getBoolean(NotiTimePrefs.KEY_ONBOARDING_DONE, false)
 
         val savedTotal = NotiTimePrefs.clampInterval(
             prefs.getLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, NotiTimePrefs.DEFAULT_INTERVAL_MINUTES)
@@ -187,7 +180,7 @@ class MainActivity : ComponentActivity() {
         isTargetEnabled = prefs.getBoolean(NotiTimePrefs.KEY_IS_TARGET_ENABLED, false)
 
         val defaultAccentIndex = MeshPresets.indexOfFirst {
-            it.name.equals("Oceanic Bliss", ignoreCase = true)
+            it.name.equals("Oceanic Abyss", ignoreCase = true)
         }.takeIf { it >= 0 } ?: 0
         val defaultFaceIndex = DialStyleOptions.indexOfFirst {
             it.name.equals("Hour Matrix", ignoreCase = true)
@@ -195,7 +188,7 @@ class MainActivity : ComponentActivity() {
 
         selectedAccentIndex = prefs.getInt(NotiTimePrefs.KEY_ACCENT_INDEX, defaultAccentIndex)
             .coerceIn(0, MeshPresets.lastIndex)
-        selectedFaceIndex = prefs.getInt("watch_face_index", defaultFaceIndex)
+        selectedFaceIndex = prefs.getInt(NotiTimePrefs.KEY_WATCH_FACE_INDEX, defaultFaceIndex)
             .coerceIn(0, DialStyleOptions.lastIndex)
         refreshClockLabels()
 
@@ -207,13 +200,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             val focusManager = LocalFocusManager.current
             val keyboardController = LocalSoftwareKeyboardController.current
-            val colors = rememberAnimatedTheme(MeshPresets[selectedAccentIndex.coerceIn(0, MeshPresets.lastIndex)])
+            val colors = rememberAnimatedTheme(
+                MeshPresets[selectedAccentIndex.coerceIn(0, MeshPresets.lastIndex)]
+            )
             val isKeyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
             var selectedTab by rememberSaveable { mutableStateOf(AppTab.HOME) }
             var insightsSection by rememberSaveable { mutableIntStateOf(0) } // 0 = Today, 1 = Trends
 
-            LaunchedEffect(alertHoursInput, alertMinutesInput) {
+            LaunchedEffect(isOnboardingDone, alertHoursInput, alertMinutesInput) {
+                if (!isOnboardingDone) return@LaunchedEffect
                 val hours = alertHoursInput.toLongOrNull() ?: 0L
                 val mins = alertMinutesInput.toLongOrNull() ?: 0L
                 val rawTotal = hours * 60L + mins
@@ -223,10 +219,11 @@ class MainActivity : ComponentActivity() {
                 delay(900L)
                 savedIntervalMinutes = clamped
                 prefs.edit().putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, clamped).apply()
-                if (isTracking && isOnboardingDone) startTrackingService(clamped)
+                if (isTracking) startTrackingService(clamped)
             }
 
-            LaunchedEffect(targetHoursInput, targetMinutesInput) {
+            LaunchedEffect(isOnboardingDone, targetHoursInput, targetMinutesInput) {
+                if (!isOnboardingDone) return@LaunchedEffect
                 val hours = targetHoursInput.toLongOrNull() ?: 0L
                 val mins = targetMinutesInput.toLongOrNull() ?: 0L
                 val rawTotal = hours * 60L + mins
@@ -236,7 +233,7 @@ class MainActivity : ComponentActivity() {
                 delay(900L)
                 savedTargetMinutes = clamped
                 prefs.edit().putLong(NotiTimePrefs.KEY_DAILY_TARGET_MINUTES, clamped).apply()
-                if (isTargetEnabled && isOnboardingDone) persistTodayTarget(clamped)
+                if (isTargetEnabled) persistTodayTarget(clamped)
             }
 
             NotiTimeTheme {
@@ -257,7 +254,7 @@ class MainActivity : ComponentActivity() {
                         selectedFaceIndex = selectedFaceIndex,
                         onSelectFace = { index ->
                             selectedFaceIndex = index
-                            prefs.edit().putInt("watch_face_index", index).apply()
+                            prefs.edit().putInt(NotiTimePrefs.KEY_WATCH_FACE_INDEX, index).apply()
                         },
                         selectedPresetIndex = selectedAccentIndex,
                         onSelectTheme = { index ->
@@ -268,9 +265,7 @@ class MainActivity : ComponentActivity() {
                         isNotifAllowed = isNotifAllowed,
                         isBatteryUnrestricted = isBatteryUnrestricted,
                         onRequestUsageAccess = ::openUsageAccessSettings,
-                        onRequestNotifPermission = {
-                            askNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        },
+                        onRequestNotifPermission = ::requestNotificationPermission,
                         onRequestBatteryUnrestricted = ::openBatterySettings,
                         colors = colors,
                         onFinish = ::completeOnboarding
@@ -278,10 +273,10 @@ class MainActivity : ComponentActivity() {
                     return@NotiTimeTheme
                 }
 
-                val todayDate = remember(lastCheckedDate) { LocalDate.parse(lastCheckedDate) }
+                val activeToday = todayDate
                 val allRecordsByDate = remember(
                     pastRecordsByDate,
-                    todayDate,
+                    activeToday,
                     usageData.totalMinutes,
                     usageData.intervals,
                     reminderCount,
@@ -292,8 +287,8 @@ class MainActivity : ComponentActivity() {
                     val map = HashMap<LocalDate, DailyRecord>(pastRecordsByDate.size + 1)
                     map.putAll(pastRecordsByDate)
                     if (usageData.totalMinutes > 0L || usageData.intervals.isNotEmpty() || reminderCount > 0) {
-                        map[todayDate] = DailyRecord(
-                            date = todayDate,
+                        map[activeToday] = DailyRecord(
+                            date = activeToday,
                             totalMinutes = usageData.totalMinutes,
                             reminderCount = reminderCount,
                             intervals = usageData.intervals,
@@ -307,13 +302,21 @@ class MainActivity : ComponentActivity() {
                 val mergedSessions = remember(usageData.intervals) {
                     mergeCloseIntervals(usageData.intervals)
                 }
-                val insights = remember(usageData.intervals) {
-                    computePickupInsights(usageData.intervals)
+                val sessionStats = remember(mergedSessions, usageData.totalMinutes) {
+                    computeSessionStats(mergedSessions, usageData.totalMinutes)
                 }
-                val evalMinute = (currentTimeMinutes * 2f).roundToInt() / 2f
+                val insights = remember(mergedSessions) {
+                    computePickupInsights(usageData.intervals, preMerged = mergedSessions)
+                }
+                val evalMinute by remember {
+                    derivedStateOf { (currentTimeMinutes * 2f).roundToInt() / 2f }
+                }
+                val elapsedMinute by remember {
+                    derivedStateOf { currentTimeMinutes.toInt().toFloat() }
+                }
                 val responseStats = remember(
                     todayReminderTimes,
-                    usageData.intervals,
+                    mergedSessions,
                     evalMinute,
                     usageData.hasActiveSession
                 ) {
@@ -321,25 +324,9 @@ class MainActivity : ComponentActivity() {
                         reminderTimes = todayReminderTimes,
                         rawIntervals = usageData.intervals,
                         nowMinuteOfDay = evalMinute,
-                        hasActiveSession = usageData.hasActiveSession
+                        hasActiveSession = usageData.hasActiveSession,
+                        preMerged = mergedSessions
                     )
-                }
-                val longestSessionMin = remember(mergedSessions, usageData.totalMinutes) {
-                    val maxFromSessions = mergedSessions.maxOfOrNull {
-                        (it.endMinuteOfDay - it.startMinuteOfDay).toInt().coerceAtLeast(0)
-                    } ?: 0
-                    maxFromSessions.coerceIn(0, usageData.totalMinutes.toInt().coerceAtLeast(0))
-                }
-                val averageSessionMin = remember(mergedSessions) {
-                    val realSessions = mergedSessions.filter {
-                        (it.endMinuteOfDay - it.startMinuteOfDay) >= 1f
-                    }
-                    if (realSessions.isEmpty()) 0L
-                    else realSessions
-                        .map { (it.endMinuteOfDay - it.startMinuteOfDay) }
-                        .average()
-                        .roundToInt()
-                        .toLong()
                 }
 
                 val drawProgress = remember { Animatable(0f) }
@@ -428,7 +415,7 @@ class MainActivity : ComponentActivity() {
                                                         buttonStart = colors.buttonStart,
                                                         buttonEnd = colors.buttonEnd,
                                                         onButtonColor = colors.onButton,
-                                                        onClick = { askNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                                                        onClick = ::requestNotificationPermission
                                                     )
                                                 }
                                                 if (needsBatteryBanner) {
@@ -447,37 +434,16 @@ class MainActivity : ComponentActivity() {
 
                                         if (isUsageAllowed) {
                                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
-                                                    StatPill(
-                                                        label = "Total Time",
-                                                        value = formatDurationApp(usageData.totalMinutes),
-                                                        dotColor = colors.secondary,
-                                                        modifier = Modifier.weight(1f)
-                                                    )
-                                                    StatPill(
-                                                        label = "Longest",
-                                                        value = formatDurationApp(longestSessionMin.toLong()),
-                                                        dotColor = colors.accent,
-                                                        modifier = Modifier.weight(1f)
-                                                    )
-                                                }
-                                                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
-                                                    StatPill(
-                                                        label = "Avg Session",
-                                                        value = formatDurationApp(averageSessionMin),
-                                                        dotColor = Color(0xE6FFFFFF),
-                                                        modifier = Modifier.weight(1f)
-                                                    )
-                                                    StatPill(
-                                                        label = "Reminders",
-                                                        value = "$reminderCount ${if (reminderCount == 1) "time" else "times"}",
-                                                        dotColor = colors.secondary,
-                                                        modifier = Modifier.weight(1f)
-                                                    )
-                                                }
+                                                SummaryStatGrid(
+                                                    totalMinutes = usageData.totalMinutes,
+                                                    longestMinutes = sessionStats.longestMinutes,
+                                                    averageMinutes = sessionStats.averageMinutes,
+                                                    reminderCount = reminderCount,
+                                                    colors = colors
+                                                )
                                                 ElapsedDayRow(
                                                     totalMinutes = usageData.totalMinutes,
-                                                    elapsedMinutes = currentTimeMinutes,
+                                                    elapsedMinutes = elapsedMinute,
                                                     colors = colors
                                                 )
                                             }
@@ -489,7 +455,6 @@ class MainActivity : ComponentActivity() {
                                                 totalMinutes = usageData.totalMinutes,
                                                 nowMinutes = { currentTimeMinutes },
                                                 accentColor = colors.accent,
-                                                secondaryColor = colors.secondary,
                                                 drawProgress = { drawProgress.value },
                                                 styleIndex = selectedFaceIndex
                                             )
@@ -533,6 +498,8 @@ class MainActivity : ComponentActivity() {
                                             )
                                             Text(
                                                 text = when {
+                                                    insightsSection == 0 && !isUsageAllowed ->
+                                                        "Usage access required"
                                                     insightsSection == 0 ->
                                                         "${insights.totalPickups} ${if (insights.totalPickups == 1) "pickup" else "pickups"} today"
                                                     isTargetEnabled ->
@@ -545,43 +512,12 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
 
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .liquidGlass(CircleShape)
-                                                .padding(4.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            listOf("Today", "Trends").forEachIndexed { idx, label ->
-                                                val isSelected = insightsSection == idx
-                                                Box(
-                                                    contentAlignment = Alignment.Center,
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .clip(CircleShape)
-                                                        .background(
-                                                            if (isSelected) colors.accent.copy(alpha = 0.24f) else Color.Transparent
-                                                        )
-                                                        .border(
-                                                            width = 0.8.dp,
-                                                            color = if (isSelected) colors.accent.copy(alpha = 0.50f) else Color.Transparent,
-                                                            shape = CircleShape
-                                                        )
-                                                        .clickable(
-                                                            interactionSource = remember { MutableInteractionSource() },
-                                                            indication = null
-                                                        ) { insightsSection = idx }
-                                                        .padding(vertical = 9.dp)
-                                                ) {
-                                                    Text(
-                                                        text = label,
-                                                        color = if (isSelected) TextPrimary else TextMuted,
-                                                        fontSize = 13.sp,
-                                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
-                                                    )
-                                                }
-                                            }
-                                        }
+                                        GlassSegmentedToggle(
+                                            options = InsightsSectionOptions,
+                                            selectedIndex = insightsSection,
+                                            accentColor = colors.accent,
+                                            onSelect = { insightsSection = it }
+                                        )
 
                                         if (insightsSection == 0) {
                                             if (!isUsageAllowed) {
@@ -604,7 +540,7 @@ class MainActivity : ComponentActivity() {
                                         } else {
                                             TrendsTabContent(
                                                 recordsByDate = allRecordsByDate,
-                                                today = todayDate,
+                                                today = activeToday,
                                                 isTargetEnabled = isTargetEnabled,
                                                 targetMinutes = savedTargetMinutes,
                                                 accentColor = colors.accent,
@@ -640,7 +576,11 @@ class MainActivity : ComponentActivity() {
                                                 letterSpacing = (-0.5).sp
                                             )
                                             Text(
-                                                text = "${mergedSessions.size} ${if (mergedSessions.size == 1) "session" else "sessions"} recorded",
+                                                text = if (isUsageAllowed) {
+                                                    "${mergedSessions.size} ${if (mergedSessions.size == 1) "session" else "sessions"} recorded"
+                                                } else {
+                                                    "Usage access required"
+                                                },
                                                 color = TextMuted,
                                                 fontSize = 13.sp
                                             )
@@ -665,7 +605,8 @@ class MainActivity : ComponentActivity() {
                                                 modifier = Modifier
                                                     .weight(1f, fill = false)
                                                     .navigationBarsPadding()
-                                                    .padding(bottom = 98.dp)
+                                                    .padding(bottom = 98.dp),
+                                                preMerged = mergedSessions
                                             )
                                         }
                                     }
@@ -713,8 +654,11 @@ class MainActivity : ComponentActivity() {
                                             onAlertHoursChange = { alertHoursInput = it },
                                             onAlertMinutesChange = { alertMinutesInput = it },
                                             onAlertDone = {
+                                                val prev = savedIntervalMinutes
                                                 val interval = applyAndNormalizeInterval()
-                                                if (isTracking) startTrackingService(interval)
+                                                if (isTracking && (interval != prev || !ScreenTimeService.isRunning)) {
+                                                    startTrackingService(interval)
+                                                }
                                             },
                                             onSelectAlertPreset = ::selectAlertPreset,
                                             isTargetEnabled = isTargetEnabled,
@@ -729,7 +673,7 @@ class MainActivity : ComponentActivity() {
                                             selectedFaceIndex = selectedFaceIndex,
                                             onSelectFace = { index ->
                                                 selectedFaceIndex = index
-                                                prefs.edit().putInt("watch_face_index", index).apply()
+                                                prefs.edit().putInt(NotiTimePrefs.KEY_WATCH_FACE_INDEX, index).apply()
                                             },
                                             selectedPresetIndex = selectedAccentIndex,
                                             onSelectTheme = { index ->
@@ -743,10 +687,9 @@ class MainActivity : ComponentActivity() {
                                             isNotifAllowed = isNotifAllowed,
                                             isBatteryUnrestricted = isBatteryUnrestricted,
                                             onRequestUsageAccess = ::openUsageAccessSettings,
-                                            onRequestNotifPermission = {
-                                                askNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                            },
-                                            onRequestBatteryUnrestricted = ::openBatterySettings
+                                            onRequestNotifPermission = ::requestNotificationPermission,
+                                            onRequestBatteryUnrestricted = ::openBatterySettings,
+                                            today = activeToday
                                         )
                                     }
                                 }
@@ -757,6 +700,14 @@ class MainActivity : ComponentActivity() {
                             FloatingBottomTabBar(
                                 selectedTab = selectedTab,
                                 onSelectTab = { tab ->
+                                    if (selectedTab == AppTab.SETTINGS && tab != AppTab.SETTINGS) {
+                                        val prevInterval = savedIntervalMinutes
+                                        val nextInterval = applyAndNormalizeInterval()
+                                        if (isTracking && (nextInterval != prevInterval || !ScreenTimeService.isRunning)) {
+                                            startTrackingService(nextInterval)
+                                        }
+                                        applyAndNormalizeTarget()
+                                    }
                                     if (tab != AppTab.SETTINGS) {
                                         focusManager.clearFocus()
                                         keyboardController?.hide()
@@ -788,18 +739,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBoolean(STATE_ONBOARDING_ACTIVE, !isOnboardingDone)
-        super.onSaveInstanceState(outState)
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            askNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     private fun completeOnboarding(enableReminders: Boolean, enableTarget: Boolean) {
         val interval = applyAndNormalizeInterval()
         val target = applyAndNormalizeTarget()
 
-        prefs.edit()
+        onboardingPrefs.edit()
             .putBoolean(NotiTimePrefs.KEY_ONBOARDING_DONE, true)
-            .putBoolean(KEY_ONBOARDING_SEEN, true)
+            .commit()
+
+        prefs.edit()
             .putBoolean(NotiTimePrefs.KEY_IS_TRACKING, enableReminders)
             .putBoolean(NotiTimePrefs.KEY_IS_TARGET_ENABLED, enableTarget)
             .putLong(NotiTimePrefs.KEY_INTERVAL_MINUTES, interval)
@@ -839,10 +793,7 @@ class MainActivity : ComponentActivity() {
     private fun updateTargetEnabled(enable: Boolean) {
         isTargetEnabled = enable
         prefs.edit().putBoolean(NotiTimePrefs.KEY_IS_TARGET_ENABLED, enable).apply()
-        if (enable) {
-            val target = applyAndNormalizeTarget()
-            persistTodayTarget(target)
-        }
+        if (enable) applyAndNormalizeTarget()
     }
 
     private fun selectAlertPreset(minutes: Long) {
@@ -871,9 +822,9 @@ class MainActivity : ComponentActivity() {
         try {
             bgExecutor.execute {
                 val loaded = loadDayHistory(appCtx, date)
-                val todayDate = LocalDate.now()
+                val todaySnap = LocalDate.now()
                 val allPast = DailyHistoryStore.loadAllRecords(appCtx)
-                    .filter { it.date.isBefore(todayDate) }
+                    .filter { it.date.isBefore(todaySnap) }
                 val pastDates = allPast.map { it.date }
                 val pastMap = allPast.associateBy { it.date }
                 refreshHandler.post {
@@ -899,9 +850,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyAndNormalizeInterval(): Long {
-        val hours = alertHoursInput.toLongOrNull() ?: 0L
-        val mins = alertMinutesInput.toLongOrNull() ?: 0L
-        val interval = NotiTimePrefs.clampInterval(hours * 60L + mins)
+        val rawTotal = (alertHoursInput.toLongOrNull() ?: 0L) * 60L +
+                (alertMinutesInput.toLongOrNull() ?: 0L)
+        val interval = if (rawTotal > 0L) NotiTimePrefs.clampInterval(rawTotal) else savedIntervalMinutes
         savedIntervalMinutes = interval
         alertHoursInput = (interval / 60L).toString()
         alertMinutesInput = (interval % 60L).toString()
@@ -910,9 +861,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyAndNormalizeTarget(): Long {
-        val hours = targetHoursInput.toLongOrNull() ?: 0L
-        val mins = targetMinutesInput.toLongOrNull() ?: 0L
-        val target = NotiTimePrefs.clampTarget(hours * 60L + mins)
+        val rawTotal = (targetHoursInput.toLongOrNull() ?: 0L) * 60L +
+                (targetMinutesInput.toLongOrNull() ?: 0L)
+        val target = if (rawTotal > 0L) NotiTimePrefs.clampTarget(rawTotal) else savedTargetMinutes
         savedTargetMinutes = target
         targetHoursInput = (target / 60L).toString()
         targetMinutesInput = (target % 60L).toString()
@@ -922,9 +873,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun persistTodayTarget(targetMinutes: Long) {
-        if (!isUsageAllowed || bgExecutor.isShutdown) return
+        val snapDate = todayDate
+        if (!isUsageAllowed || bgExecutor.isShutdown || snapDate != LocalDate.now()) return
         val appCtx = applicationContext
-        val todayDate = LocalDate.now()
         val snapTotal = usageData.totalMinutes
         val snapReminders = reminderCount
         val snapIntervals = usageData.intervals
@@ -934,7 +885,7 @@ class MainActivity : ComponentActivity() {
                     DailyHistoryStore.saveDay(
                         appCtx,
                         DailyRecord(
-                            date = todayDate,
+                            date = snapDate,
                             totalMinutes = snapTotal,
                             reminderCount = snapReminders,
                             intervals = snapIntervals,
@@ -960,15 +911,20 @@ class MainActivity : ComponentActivity() {
                 )
                 startTrackingService(interval)
             } else {
-                try {
-                    ContextCompat.startForegroundService(
-                        this,
-                        Intent(this, ScreenTimeService::class.java).apply {
-                            action = ScreenTimeService.ACTION_REPOST_LIVE
-                        }
-                    )
-                } catch (_: Exception) {
-                    // Retry on next resume
+                val isLiveShowing = getSystemService(NotificationManager::class.java)
+                    ?.activeNotifications
+                    ?.any { it.id == ScreenTimeService.LIVE_NOTIF_ID } == true
+                if (!isLiveShowing) {
+                    try {
+                        ContextCompat.startForegroundService(
+                            this,
+                            Intent(this, ScreenTimeService::class.java).apply {
+                                action = ScreenTimeService.ACTION_REPOST_LIVE
+                            }
+                        )
+                    } catch (_: Exception) {
+                        // Retry on next resume
+                    }
                 }
             }
         }
@@ -996,14 +952,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startTrackingService(intervalMinutes: Long) {
-        val initialMinutes = if (usageData.totalMinutes > 0L || usageData.intervals.isNotEmpty()) {
+        val initialMinutes = if (todayDate == LocalDate.now() &&
+            (usageData.totalMinutes > 0L || usageData.intervals.isNotEmpty())
+        ) {
             usageData.totalMinutes
         } else {
             -1L
         }
         val intent = Intent(this, ScreenTimeService::class.java)
             .putExtra(NotiTimePrefs.KEY_INTERVAL_MINUTES, intervalMinutes)
-            .putExtra("initial_minutes", initialMinutes)
+            .putExtra(ScreenTimeService.EXTRA_INITIAL_MINUTES, initialMinutes)
         try {
             ContextCompat.startForegroundService(this, intent)
         } catch (_: Exception) {
@@ -1040,25 +998,24 @@ class MainActivity : ComponentActivity() {
     private fun refreshDashboardData() {
         refreshClockLabels()
 
-        val todayDate = LocalDate.now()
-        val today = todayDate.toString()
-        lastCheckedDate = today
-        val savedDate = prefs.getString(NotiTimePrefs.KEY_REMINDER_DATE, null)
-        val todayReminders = if (savedDate == today) prefs.getInt(NotiTimePrefs.KEY_REMINDER_COUNT, 0) else 0
-        reminderCount = todayReminders
-
+        val currentDate = todayDate
         val usageAllowed = hasUsageAccess(this)
         isUsageAllowed = usageAllowed
+
         if (!usageAllowed) {
+            val todayStr = currentDate.toString()
+            val savedDate = prefs.getString(NotiTimePrefs.KEY_REMINDER_DATE, null)
+            reminderCount = if (savedDate == todayStr) prefs.getInt(NotiTimePrefs.KEY_REMINDER_COUNT, 0) else 0
             usageData = TodayUsageData(0L, emptyList(), false)
             todayReminderTimes = emptyList()
-            if (lastPastRecordsDate != todayDate && !bgExecutor.isShutdown) {
+            if (lastPastRecordsDate != currentDate && !bgExecutor.isShutdown) {
                 val appCtx = applicationContext
                 try {
                     bgExecutor.execute {
+                        if (lastPastRecordsDate == currentDate) return@execute
                         val allPast = DailyHistoryStore.loadAllRecords(appCtx)
-                            .filter { it.date.isBefore(todayDate) }
-                        lastPastRecordsDate = todayDate
+                            .filter { it.date.isBefore(currentDate) }
+                        lastPastRecordsDate = currentDate
                         refreshHandler.post {
                             if (!isFinishing && !isDestroyed) {
                                 savedPastDates = allPast.map { it.date }
@@ -1074,49 +1031,63 @@ class MainActivity : ComponentActivity() {
             isRefreshingUsage = true
             val appCtx = applicationContext
             val targetForToday = if (isTargetEnabled) savedTargetMinutes else 0L
-            val shouldReloadPast = lastPastRecordsDate != todayDate
             try {
                 bgExecutor.execute {
                     val result = try {
-                        if (lastBackfilledDate != todayDate) {
-                            lastBackfilledDate = todayDate
-                            loadDayHistory(appCtx, todayDate.minusDays(1))
+                        val snapshotDate = LocalDate.now()
+                        val todayStr = snapshotDate.toString()
+                        val todayReminders = if (prefs.getString(NotiTimePrefs.KEY_REMINDER_DATE, null) == todayStr) {
+                            prefs.getInt(NotiTimePrefs.KEY_REMINDER_COUNT, 0)
+                        } else {
+                            0
                         }
-                        val fresh = getTodayUsageData(appCtx)
-                        if (fresh.totalMinutes > 0L || fresh.intervals.isNotEmpty() || todayReminders > 0) {
+                        if (lastBackfilledDate != snapshotDate) {
+                            lastBackfilledDate = snapshotDate
+                            loadDayHistory(appCtx, snapshotDate.minusDays(1))
+                        }
+                        val fresh = getUsageDataForDate(appCtx, snapshotDate)
+                        val savedToday = if (fresh.totalMinutes > 0L || fresh.intervals.isNotEmpty() || todayReminders > 0) {
                             DailyHistoryStore.saveDay(
                                 appCtx,
                                 DailyRecord(
-                                    date = todayDate,
+                                    date = snapshotDate,
                                     totalMinutes = fresh.totalMinutes,
                                     reminderCount = todayReminders,
                                     intervals = fresh.intervals,
                                     targetMinutes = targetForToday
                                 )
                             )
+                        } else {
+                            DailyHistoryStore.loadDay(appCtx, snapshotDate)
                         }
-                        MilestoneChecker.maybeCheckMorningMilestones(appCtx, todayDate)
-                        val savedTimes = DailyHistoryStore.loadDay(appCtx, todayDate)?.reminderTimes.orEmpty()
-                        val reloadedPast = if (shouldReloadPast) {
-                            lastPastRecordsDate = todayDate
+                        MilestoneChecker.maybeCheckMorningMilestones(appCtx, snapshotDate)
+                        val reloadedPast = if (lastPastRecordsDate != snapshotDate) {
+                            lastPastRecordsDate = snapshotDate
                             DailyHistoryStore.loadAllRecords(appCtx)
-                                .filter { it.date.isBefore(todayDate) }
+                                .filter { it.date.isBefore(snapshotDate) }
                         } else {
                             null
                         }
-                        Triple(fresh, savedTimes, reloadedPast)
+                        DashboardSnapshot(
+                            date = snapshotDate,
+                            usage = fresh,
+                            reminderCount = todayReminders,
+                            reminderTimes = savedToday?.reminderTimes.orEmpty(),
+                            pastRecords = reloadedPast
+                        )
                     } finally {
                         isRefreshingUsage = false
                     }
                     refreshHandler.post {
                         if (!isFinishing && !isDestroyed) {
-                            result.third?.let { allPast ->
+                            result.pastRecords?.let { allPast ->
                                 savedPastDates = allPast.map { it.date }
                                 pastRecordsByDate = allPast.associateBy { it.date }
                             }
-                            if (isUsageAllowed) {
-                                usageData = result.first
-                                todayReminderTimes = result.second
+                            if (isUsageAllowed && result.date == todayDate && result.date == LocalDate.now()) {
+                                usageData = result.usage
+                                reminderCount = result.reminderCount
+                                todayReminderTimes = result.reminderTimes
                             }
                         }
                     }
@@ -1132,7 +1103,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshClockLabels() {
-        val now = LocalTime.now()
+        val now = LocalDateTime.now()
+        todayDate = now.toLocalDate()
         currentTimeMinutes = now.hour * 60f + now.minute + now.second / 60f
         greeting = when (now.hour) {
             in 5..11 -> "Good morning"
@@ -1140,11 +1112,6 @@ class MainActivity : ComponentActivity() {
             in 17..20 -> "Good evening"
             else -> "Good night"
         }
-        todayLabel = LocalDate.now().format(DateHeaderFormatter).uppercase()
-    }
-
-    companion object {
-        private const val KEY_ONBOARDING_SEEN = "onboarding_seen"
-        private const val STATE_ONBOARDING_ACTIVE = "state_onboarding_active"
+        todayLabel = now.toLocalDate().format(DateHeaderFormatter).uppercase()
     }
 }

@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,12 +39,12 @@ import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -51,18 +52,10 @@ import androidx.compose.ui.unit.dp
 internal val TextPrimary = Color(0xFFFFFFFF)
 internal val TextMuted = Color(0xE0EEF4FC)
 
-// Clean, non-smoky frosted tint layered over the live blurred backdrop
 internal val GlassFillBrush = Brush.verticalGradient(
     0.00f to Color(0x26FFFFFF),
     0.24f to Color(0x12FFFFFF),
     0.76f to Color(0x0BFFFFFF),
-    1.00f to Color(0x1BFFFFFF)
-)
-
-internal val GlassDialSheenBrush = Brush.linearGradient(
-    0.00f to Color(0x24FFFFFF),
-    0.35f to Color(0x0DFFFFFF),
-    0.75f to Color(0x08FFFFFF),
     1.00f to Color(0x1BFFFFFF)
 )
 
@@ -72,7 +65,6 @@ internal val GlassRecessedBrush = Brush.verticalGradient(
     1.00f to Color(0x16FFFFFF)
 )
 
-// Thin specular glass rim
 internal val GlassBorderBrush = Brush.verticalGradient(
     0.00f to Color(0x94FFFFFF),
     0.22f to Color(0x30FFFFFF),
@@ -87,30 +79,12 @@ internal val ButtonSpecularBrush = Brush.verticalGradient(
     1.00f to Color(0x6EFFFFFF)
 )
 
-// Brighter milky-frosted pill for active controls (Start / Update)
-internal val ActiveGlassPillBrush = Brush.verticalGradient(
-    0.00f to Color(0x59FFFFFF),
-    0.42f to Color(0x33FFFFFF),
-    0.85f to Color(0x26FFFFFF),
-    1.00f to Color(0x3DFFFFFF)
-)
-
-internal val ActiveGlassPillBorderBrush = Brush.verticalGradient(
-    0.00f to Color(0xC2FFFFFF),
-    0.28f to Color(0x47FFFFFF),
-    0.74f to Color(0x2BFFFFFF),
-    1.00f to Color(0x7AFFFFFF)
-)
-
-internal val SubtleDividerColor = Color(0x2DFFFFFF)
-
 internal val DockShape = RoundedCornerShape(34.dp)
-internal val SheetShape = RoundedCornerShape(topStart = 34.dp, topEnd = 34.dp)
 internal val SheetRowShape = RoundedCornerShape(22.dp)
 internal val BannerShape = RoundedCornerShape(28.dp)
 
 internal class BlurredBackdropState(
-    val layer: GraphicsLayer,
+    val layer: GraphicsLayer?,
     val isBlurSupported: Boolean
 ) {
     var originInRoot by mutableStateOf(Offset.Zero)
@@ -138,12 +112,13 @@ internal fun Modifier.liquidGlass(
         }
         .clip(shape)
         .drawBehind {
-            if (backdrop != null && backdrop.isBlurSupported && backdrop.hasContent) {
+            val layer = backdrop?.layer
+            if (backdrop != null && backdrop.isBlurSupported && backdrop.hasContent && layer != null) {
                 translate(
                     left = backdrop.originInRoot.x - positionInRoot.x,
                     top = backdrop.originInRoot.y - positionInRoot.y
                 ) {
-                    drawLayer(backdrop.layer)
+                    drawLayer(layer)
                 }
             }
             drawRect(brush = tint)
@@ -180,8 +155,7 @@ internal data class AnimatedThemeColors(
     val orbCorner: Color,
     val buttonStart: Color,
     val buttonEnd: Color,
-    val onButton: Color,
-    val sheet: Color
+    val onButton: Color
 )
 
 internal val MeshPresets = listOf(
@@ -364,8 +338,7 @@ internal fun rememberAnimatedTheme(preset: MeshPreset): AnimatedThemeColors {
         orbCorner = orbCorner,
         buttonStart = buttonStart,
         buttonEnd = buttonEnd,
-        onButton = onButton,
-        sheet = lerp(bgBottomRight, Color(0xFF04060B), 0.35f).copy(alpha = 0.72f)
+        onButton = onButton
     )
 }
 
@@ -374,10 +347,22 @@ internal fun MeshBackground(
     colors: AnimatedThemeColors,
     content: @Composable () -> Unit
 ) {
+    val density = LocalDensity.current
     val isBlurSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-    val blurredLayer = rememberGraphicsLayer()
+    val blurredLayer: GraphicsLayer? = if (isBlurSupported) rememberGraphicsLayer() else null
     val backdropState = remember(blurredLayer, isBlurSupported) {
         BlurredBackdropState(layer = blurredLayer, isBlurSupported = isBlurSupported)
+    }
+
+    LaunchedEffect(density, isBlurSupported, blurredLayer) {
+        if (isBlurSupported && blurredLayer != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val blurPx = with(density) { 16.dp.toPx() }
+            blurredLayer.renderEffect = RenderEffect.createBlurEffect(
+                blurPx,
+                blurPx,
+                Shader.TileMode.CLAMP
+            ).asComposeRenderEffect()
+        }
     }
 
     CompositionLocalProvider(LocalBlurredBackdrop provides backdropState) {
@@ -390,15 +375,6 @@ internal fun MeshBackground(
                 .drawWithCache {
                     val w = size.width.coerceAtLeast(1f)
                     val h = size.height.coerceAtLeast(1f)
-                    val blurPx = 16.dp.toPx()
-
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        blurredLayer.renderEffect = RenderEffect.createBlurEffect(
-                            blurPx,
-                            blurPx,
-                            Shader.TileMode.CLAMP
-                        ).asComposeRenderEffect()
-                    }
 
                     val basePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
                         shader = LinearGradient(
@@ -461,7 +437,6 @@ internal fun MeshBackground(
                         )
                     }
 
-                    // Soft-edged luminous discs crossing behind card borders so the Gaussian blur shows clearly
                     fun discPaint(cx: Float, cy: Float, r: Float, inner: Color, outer: Color) =
                         Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
                             shader = RadialGradient(
@@ -511,7 +486,7 @@ internal fun MeshBackground(
                     }
 
                     onDrawBehind {
-                        if (isBlurSupported) {
+                        if (isBlurSupported && blurredLayer != null) {
                             blurredLayer.record(
                                 density = this,
                                 layoutDirection = layoutDirection,

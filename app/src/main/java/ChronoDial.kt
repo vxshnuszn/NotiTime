@@ -24,10 +24,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -50,6 +53,12 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
+internal val HourAxisLabels = listOf("00", "06", "12", "18", "24")
+private val CardinalHours = listOf(0 to "00", 6 to "06", 12 to "12", 18 to "18")
+private val RibbonMarks = intArrayOf(3, 6, 9, 12, 15, 18, 21)
+private val HorizonMarks = intArrayOf(6, 12, 18)
+private val MatrixLegendAlphas = listOf(0.08f, 0.34f, 0.62f, 0.94f)
+
 internal data class DialStyleOption(
     val name: String,
     val subtitle: String
@@ -62,6 +71,7 @@ internal val DialStyleOptions = listOf(
     DialStyleOption("Hour Matrix", "4×6 heatmap with hour & minutes")
 )
 
+@Suppress("UNUSED_PARAMETER")
 @Composable
 internal fun ModernChronoDial24h(
     intervals: List<UsageInterval>,
@@ -70,11 +80,14 @@ internal fun ModernChronoDial24h(
     totalMinutes: Long,
     nowMinutes: () -> Float,
     accentColor: Color,
-    secondaryColor: Color,
+    secondaryColor: Color = accentColor,
     drawProgress: () -> Float,
     styleIndex: Int = 0
 ) {
     val safeStyle = styleIndex.coerceIn(0, DialStyleOptions.lastIndex)
+    val hourlyMinutes = remember(intervals) { computeHourlyMinutes(intervals) }
+    val peakLabel = remember(hourlyMinutes) { formatPeakHour(hourlyMinutes) }
+    val onScreenPct = formatDayOnScreenPct(totalMinutes)
 
     Box(
         contentAlignment = Alignment.Center,
@@ -91,6 +104,8 @@ internal fun ModernChronoDial24h(
             when (style) {
                 0 -> ClassicDialView(
                     intervals = intervals,
+                    peakLabel = peakLabel,
+                    onScreenPct = onScreenPct,
                     hasActiveSession = hasActiveSession,
                     sessionCount = sessionCount,
                     totalMinutes = totalMinutes,
@@ -100,6 +115,9 @@ internal fun ModernChronoDial24h(
                 )
                 1 -> DayRibbonView(
                     intervals = intervals,
+                    hourlyMinutes = hourlyMinutes,
+                    peakLabel = peakLabel,
+                    onScreenPct = onScreenPct,
                     hasActiveSession = hasActiveSession,
                     sessionCount = sessionCount,
                     totalMinutes = totalMinutes,
@@ -109,6 +127,8 @@ internal fun ModernChronoDial24h(
                 )
                 2 -> HorizonArcView(
                     intervals = intervals,
+                    peakLabel = peakLabel,
+                    onScreenPct = onScreenPct,
                     hasActiveSession = hasActiveSession,
                     sessionCount = sessionCount,
                     totalMinutes = totalMinutes,
@@ -117,7 +137,9 @@ internal fun ModernChronoDial24h(
                     drawProgress = drawProgress
                 )
                 else -> HourMatrixView(
-                    intervals = intervals,
+                    hourlyMinutes = hourlyMinutes,
+                    peakLabel = peakLabel,
+                    onScreenPct = onScreenPct,
                     hasActiveSession = hasActiveSession,
                     sessionCount = sessionCount,
                     totalMinutes = totalMinutes,
@@ -133,6 +155,8 @@ internal fun ModernChronoDial24h(
 @Composable
 private fun ClassicDialView(
     intervals: List<UsageInterval>,
+    peakLabel: String,
+    onScreenPct: Int,
     hasActiveSession: Boolean,
     sessionCount: Int,
     totalMinutes: Long,
@@ -140,11 +164,6 @@ private fun ClassicDialView(
     accentColor: Color,
     drawProgress: () -> Float
 ) {
-    val hourlyMinutes = remember(intervals) { computeHourlyMinutes(intervals) }
-    val peakLabel = remember(hourlyMinutes) { formatPeakHour(hourlyMinutes) }
-    val nowMin = nowMinutes().coerceIn(0f, 1440f)
-    val onScreenPct = formatDayOnScreenPct(totalMinutes)
-
     val labelPaint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color(0xBDFFFFFF).toArgb()
@@ -168,6 +187,7 @@ private fun ClassicDialView(
                 val cy = size.height / 2f
                 val r = size.minDimension / 2f
                 val progress = drawProgress().coerceIn(0f, 1f)
+                val nowMin = nowMinutes().coerceIn(0f, 1440f)
 
                 for (step in 0 until 48) {
                     val isHour = step % 2 == 0
@@ -203,11 +223,13 @@ private fun ClassicDialView(
                     )
                 }
 
-                labelPaint.textSize = 11.5.sp.toPx()
-                val numOffset = labelPaint.textSize * 0.35f
+                val targetTextSize = 11.5.sp.toPx()
+                if (labelPaint.textSize != targetTextSize) {
+                    labelPaint.textSize = targetTextSize
+                }
+                val numOffset = targetTextSize * 0.35f
                 val numR = r * 0.79f
-                val cardinals = listOf(0 to "00", 6 to "06", 12 to "12", 18 to "18")
-                for ((hour, label) in cardinals) {
+                for ((hour, label) in CardinalHours) {
                     val angleRad = Math.toRadians(-90.0 + (hour / 24.0) * 360.0)
                     val tx = cx + (cos(angleRad) * numR).toFloat()
                     val ty = cy + (sin(angleRad) * numR).toFloat() + numOffset
@@ -227,8 +249,11 @@ private fun ClassicDialView(
                 )
 
                 for (iv in intervals) {
-                    val startDeg = -90f + (iv.startMinuteOfDay / 1440f) * 360f
-                    val rawSweep = ((iv.endMinuteOfDay - iv.startMinuteOfDay) / 1440f) * 360f
+                    val start = iv.startMinuteOfDay.coerceIn(0f, 1440f)
+                    val end = iv.endMinuteOfDay.coerceIn(start, 1440f)
+                    if (end <= start) continue
+                    val startDeg = -90f + (start / 1440f) * 360f
+                    val rawSweep = ((end - start) / 1440f) * 360f
                     val sweep = max(rawSweep, 1.8f) * progress
                     if (sweep > 0.2f) {
                         drawArc(
@@ -293,6 +318,9 @@ private fun ClassicDialView(
 @Composable
 private fun DayRibbonView(
     intervals: List<UsageInterval>,
+    hourlyMinutes: FloatArray,
+    peakLabel: String,
+    onScreenPct: Int,
     hasActiveSession: Boolean,
     sessionCount: Int,
     totalMinutes: Long,
@@ -300,11 +328,9 @@ private fun DayRibbonView(
     accentColor: Color,
     drawProgress: () -> Float
 ) {
-    val hourlyMinutes = remember(intervals) { computeHourlyMinutes(intervals) }
-    val peakLabel = remember(hourlyMinutes) { formatPeakHour(hourlyMinutes) }
-    val nowMin = nowMinutes().coerceIn(0f, 1440f)
-    val currentHour = (nowMin / 60f).toInt().coerceIn(0, 23)
-    val onScreenPct = formatDayOnScreenPct(totalMinutes)
+    val currentHour by remember(nowMinutes) {
+        derivedStateOf { (nowMinutes().coerceIn(0f, 1440f) / 60f).toInt().coerceIn(0, 23) }
+    }
     val trackPath = remember { Path() }
 
     Column(
@@ -395,7 +421,9 @@ private fun DayRibbonView(
             val trackTop = (h - trackH) / 2f
             val trackRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
             val progress = drawProgress().coerceIn(0f, 1f)
-            val nowX = ((nowMin / 1440f) * w).coerceIn(2.dp.toPx(), w - 2.dp.toPx())
+            val nowMin = nowMinutes().coerceIn(0f, 1440f)
+            val edge = 2.dp.toPx()
+            val nowX = if (w > edge * 2f) ((nowMin / 1440f) * w).coerceIn(edge, w - edge) else w / 2f
 
             trackPath.reset()
             trackPath.addRoundRect(
@@ -416,7 +444,7 @@ private fun DayRibbonView(
                     topLeft = Offset(0f, trackTop),
                     size = Size(nowX, trackH)
                 )
-                for (markHour in listOf(3, 6, 9, 12, 15, 18, 21)) {
+                for (markHour in RibbonMarks) {
                     val mx = (markHour / 24f) * w
                     drawLine(
                         color = Color(0x24FFFFFF),
@@ -427,8 +455,11 @@ private fun DayRibbonView(
                 }
                 val minBandW = 1.5.dp.toPx()
                 for (iv in intervals) {
-                    val startX = (iv.startMinuteOfDay.coerceIn(0f, 1440f) / 1440f) * w
-                    val rawW = ((iv.endMinuteOfDay - iv.startMinuteOfDay).coerceAtLeast(0f) / 1440f) * w
+                    val start = iv.startMinuteOfDay.coerceIn(0f, 1440f)
+                    val end = iv.endMinuteOfDay.coerceIn(start, 1440f)
+                    if (end <= start) continue
+                    val startX = (start / 1440f) * w
+                    val rawW = ((end - start) / 1440f) * w
                     val bandW = max(rawW, minBandW) * progress
                     if (bandW > 0.4f && startX < w) {
                         drawRect(
@@ -465,7 +496,7 @@ private fun DayRibbonView(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            listOf("00", "06", "12", "18", "24").forEach { hour ->
+            HourAxisLabels.forEach { hour ->
                 Text(
                     text = hour,
                     color = TextMuted.copy(alpha = 0.72f),
@@ -488,6 +519,8 @@ private fun DayRibbonView(
 @Composable
 private fun HorizonArcView(
     intervals: List<UsageInterval>,
+    peakLabel: String,
+    onScreenPct: Int,
     hasActiveSession: Boolean,
     sessionCount: Int,
     totalMinutes: Long,
@@ -495,11 +528,6 @@ private fun HorizonArcView(
     accentColor: Color,
     drawProgress: () -> Float
 ) {
-    val hourlyMinutes = remember(intervals) { computeHourlyMinutes(intervals) }
-    val peakLabel = remember(hourlyMinutes) { formatPeakHour(hourlyMinutes) }
-    val nowMin = nowMinutes().coerceIn(0f, 1440f)
-    val onScreenPct = formatDayOnScreenPct(totalMinutes)
-
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
@@ -520,17 +548,24 @@ private fun HorizonArcView(
             ) {
                 val cx = size.width / 2f
                 val cy = size.height - 16.dp.toPx()
-                val arcR = min(cx - 18.dp.toPx(), cy - 16.dp.toPx())
+                val arcR = min(cx - 18.dp.toPx(), cy - 16.dp.toPx()).coerceAtLeast(1f)
                 val arcTopLeft = Offset(cx - arcR, cy - arcR)
                 val arcSize = Size(arcR * 2f, arcR * 2f)
                 val progress = drawProgress().coerceIn(0f, 1f)
+                val nowMin = nowMinutes().coerceIn(0f, 1440f)
 
-                for (hour in listOf(6, 12, 18)) {
+                for (hour in HorizonMarks) {
                     val rad = Math.toRadians(180.0 + (hour / 24.0) * 180.0)
                     drawLine(
                         color = Color(0x45FFFFFF),
-                        start = Offset(cx + (cos(rad) * (arcR - 11.dp.toPx())).toFloat(), cy + (sin(rad) * (arcR - 11.dp.toPx())).toFloat()),
-                        end = Offset(cx + (cos(rad) * (arcR + 11.dp.toPx())).toFloat(), cy + (sin(rad) * (arcR + 11.dp.toPx())).toFloat()),
+                        start = Offset(
+                            cx + (cos(rad) * (arcR - 11.dp.toPx())).toFloat(),
+                            cy + (sin(rad) * (arcR - 11.dp.toPx())).toFloat()
+                        ),
+                        end = Offset(
+                            cx + (cos(rad) * (arcR + 11.dp.toPx())).toFloat(),
+                            cy + (sin(rad) * (arcR + 11.dp.toPx())).toFloat()
+                        ),
                         strokeWidth = 1.dp.toPx(),
                         cap = StrokeCap.Round
                     )
@@ -547,8 +582,11 @@ private fun HorizonArcView(
                 )
 
                 for (iv in intervals) {
-                    val startDeg = 180f + (iv.startMinuteOfDay.coerceIn(0f, 1440f) / 1440f) * 180f
-                    val rawSweep = ((iv.endMinuteOfDay - iv.startMinuteOfDay).coerceAtLeast(0f) / 1440f) * 180f
+                    val start = iv.startMinuteOfDay.coerceIn(0f, 1440f)
+                    val end = iv.endMinuteOfDay.coerceIn(start, 1440f)
+                    if (end <= start) continue
+                    val startDeg = 180f + (start / 1440f) * 180f
+                    val rawSweep = ((end - start) / 1440f) * 180f
                     val sweep = max(rawSweep, 1.5f) * progress
                     if (sweep > 0.2f) {
                         drawArc(
@@ -566,8 +604,14 @@ private fun HorizonArcView(
                 val nowRad = Math.toRadians(180.0 + (nowMin / 1440.0) * 180.0)
                 drawLine(
                     color = accentColor,
-                    start = Offset(cx + (cos(nowRad) * (arcR - 13.dp.toPx())).toFloat(), cy + (sin(nowRad) * (arcR - 13.dp.toPx())).toFloat()),
-                    end = Offset(cx + (cos(nowRad) * (arcR + 13.dp.toPx())).toFloat(), cy + (sin(nowRad) * (arcR + 13.dp.toPx())).toFloat()),
+                    start = Offset(
+                        cx + (cos(nowRad) * (arcR - 13.dp.toPx())).toFloat(),
+                        cy + (sin(nowRad) * (arcR - 13.dp.toPx())).toFloat()
+                    ),
+                    end = Offset(
+                        cx + (cos(nowRad) * (arcR + 13.dp.toPx())).toFloat(),
+                        cy + (sin(nowRad) * (arcR + 13.dp.toPx())).toFloat()
+                    ),
                     strokeWidth = 2.4.dp.toPx(),
                     cap = StrokeCap.Round
                 )
@@ -596,8 +640,18 @@ private fun HorizonArcView(
                     .align(Alignment.BottomCenter),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("00", color = TextMuted.copy(alpha = 0.72f), fontSize = 10.sp)
-                Text("24", color = TextMuted.copy(alpha = 0.72f), fontSize = 10.sp)
+                Text(
+                    text = "00",
+                    color = TextMuted.copy(alpha = 0.72f),
+                    fontSize = 10.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum")
+                )
+                Text(
+                    text = "24",
+                    color = TextMuted.copy(alpha = 0.72f),
+                    fontSize = 10.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum")
+                )
             }
         }
 
@@ -613,7 +667,9 @@ private fun HorizonArcView(
 
 @Composable
 private fun HourMatrixView(
-    intervals: List<UsageInterval>,
+    hourlyMinutes: FloatArray,
+    peakLabel: String,
+    onScreenPct: Int,
     hasActiveSession: Boolean,
     sessionCount: Int,
     totalMinutes: Long,
@@ -621,13 +677,11 @@ private fun HourMatrixView(
     accentColor: Color,
     drawProgress: () -> Float
 ) {
-    val hourlyMinutes = remember(intervals) { computeHourlyMinutes(intervals) }
-    val peakLabel = remember(hourlyMinutes) { formatPeakHour(hourlyMinutes) }
-    val nowMin = nowMinutes().coerceIn(0f, 1440f)
-    val currentHour = (nowMin / 60f).toInt().coerceIn(0, 23)
-    val onScreenPct = formatDayOnScreenPct(totalMinutes)
-    val progress = drawProgress().coerceIn(0f, 1f)
+    val currentHour by remember(nowMinutes) {
+        derivedStateOf { (nowMinutes().coerceIn(0f, 1440f) / 60f).toInt().coerceIn(0, 23) }
+    }
     val cellShape = remember { RoundedCornerShape(10.dp) }
+    val legendShape = remember { RoundedCornerShape(3.dp) }
 
     Column(
         modifier = Modifier
@@ -666,13 +720,16 @@ private fun HourMatrixView(
                         val hour = baseHour + col
                         val mins = hourlyMinutes[hour]
                         val norm = (mins / 45f).coerceIn(0f, 1f)
-                        val fillAlpha = if (mins < 0.25f) {
-                            0.08f
-                        } else {
-                            0.08f + (0.18f + norm * 0.68f) * progress
-                        }
                         val isNowHour = hour == currentHour
-                        val isLightCell = fillAlpha >= 0.45f
+                        val isLightCell by remember(mins, norm, drawProgress) {
+                            derivedStateOf {
+                                if (mins < 0.25f) {
+                                    false
+                                } else {
+                                    (0.08f + (0.18f + norm * 0.68f) * drawProgress().coerceIn(0f, 1f)) >= 0.45f
+                                }
+                            }
+                        }
                         val hourTextColor = when {
                             isLightCell -> Color(0xD90A111D)
                             isNowHour -> Color(0xEBFFFFFF)
@@ -691,7 +748,14 @@ private fun HourMatrixView(
                                 .weight(1f)
                                 .height(44.dp)
                                 .clip(cellShape)
-                                .background(Color.White.copy(alpha = fillAlpha))
+                                .drawBehind {
+                                    val alpha = if (mins < 0.25f) {
+                                        0.08f
+                                    } else {
+                                        0.08f + (0.18f + norm * 0.68f) * drawProgress().coerceIn(0f, 1f)
+                                    }
+                                    drawRect(Color.White.copy(alpha = alpha))
+                                }
                                 .border(
                                     width = if (isNowHour) 1.8.dp else 0.6.dp,
                                     color = if (isNowHour) accentColor else Color(0x28FFFFFF),
@@ -742,13 +806,13 @@ private fun HourMatrixView(
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Text("0m", color = TextMuted.copy(alpha = 0.62f), fontSize = 10.sp)
-                listOf(0.08f, 0.34f, 0.62f, 0.94f).forEach { alpha ->
+                MatrixLegendAlphas.forEach { alpha ->
                     Box(
                         modifier = Modifier
                             .size(width = 14.dp, height = 8.dp)
-                            .clip(RoundedCornerShape(3.dp))
+                            .clip(legendShape)
                             .background(Color.White.copy(alpha = alpha))
-                            .border(0.5.dp, Color(0x26FFFFFF), RoundedCornerShape(3.dp))
+                            .border(0.5.dp, Color(0x26FFFFFF), legendShape)
                     )
                 }
                 Text("45m+", color = TextMuted.copy(alpha = 0.62f), fontSize = 10.sp)
@@ -810,7 +874,7 @@ private fun SessionCaptionRow(
     val label = if (sessionCount == 1) "session" else "sessions"
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp)
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         if (hasActiveSession) {
             Box(
@@ -820,30 +884,24 @@ private fun SessionCaptionRow(
                     .background(accentColor)
             )
         }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Text(
-                text = sessionCount.toString(),
-                color = TextMuted.copy(alpha = 0.84f),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                style = TextStyle(fontFeatureSettings = "tnum")
-            )
-            Text(
-                text = label,
-                color = TextMuted.copy(alpha = 0.76f),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium
-            )
-        }
+        Text(
+            text = sessionCount.toString(),
+            color = TextMuted.copy(alpha = 0.84f),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            style = TextStyle(fontFeatureSettings = "tnum")
+        )
+        Text(
+            text = label,
+            color = TextMuted.copy(alpha = 0.76f),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium
+        )
     }
 }
 
-private fun formatDayOnScreenPct(totalMinutes: Long): Int {
-    return ((totalMinutes.coerceAtLeast(0L) / 1440f) * 100f).roundToInt().coerceIn(0, 100)
-}
+private fun formatDayOnScreenPct(totalMinutes: Long): Int =
+    ((totalMinutes.coerceAtLeast(0L) / 1440f) * 100f).roundToInt().coerceIn(0, 100)
 
 private fun formatPeakHour(hourlyMinutes: FloatArray): String {
     var bestHour = 0

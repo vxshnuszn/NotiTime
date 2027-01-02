@@ -13,15 +13,11 @@ class BootReceiver : BroadcastReceiver() {
         if (!prefs.getBoolean(NotiTimePrefs.KEY_IS_TRACKING, false)) return
         if (!hasUsageAccess(context) || !hasNotificationPermission(context)) return
 
-        val rawInterval = prefs.getLong(
-            NotiTimePrefs.KEY_INTERVAL_MINUTES,
-            NotiTimePrefs.DEFAULT_INTERVAL_MINUTES
-        )
-        val interval = NotiTimePrefs.clampInterval(rawInterval)
-        val serviceIntent = Intent(context, ScreenTimeService::class.java)
-            .putExtra(NotiTimePrefs.KEY_INTERVAL_MINUTES, interval)
         try {
-            ContextCompat.startForegroundService(context, serviceIntent)
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, ScreenTimeService::class.java)
+            )
         } catch (_: Exception) {
             // MainActivity will restart tracking on next open
         }
